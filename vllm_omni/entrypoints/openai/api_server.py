@@ -75,9 +75,6 @@ from vllm.entrypoints.serve.utils.api_utils import (
 from vllm.entrypoints.serve.utils.fingerprint import set_default_fingerprint_mode
 from vllm.entrypoints.serve.utils.orca_metrics import metrics_header
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
-from vllm.entrypoints.speech_to_text.translation.serving import (
-    OpenAIServingTranslation,
-)
 from vllm.exceptions import VLLMClientError
 from vllm.logger import configure_logging_from_args, init_logger
 from vllm.outputs import RequestOutput
@@ -190,8 +187,9 @@ from vllm_omni.entrypoints.openai.serving_rl_rollout import ServingRLRollout
 from vllm_omni.entrypoints.openai.serving_run import ServingRun, run_endpoint_restrictions
 from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 from vllm_omni.entrypoints.openai.serving_speech_stream import OmniStreamingSpeechHandler
-from vllm_omni.entrypoints.openai.serving_transcription import (
+from vllm_omni.entrypoints.openai.serving_speech_to_text import (
     OmniOpenAIServingTranscription,
+    OmniOpenAIServingTranslation,
 )
 from vllm_omni.entrypoints.openai.serving_video import (
     LatentEditInput,
@@ -1383,7 +1381,7 @@ async def omni_init_app_state(
         else None
     )
     state.openai_serving_translation = (
-        OpenAIServingTranslation(
+        OmniOpenAIServingTranslation(
             stt_engine_client,
             state.openai_serving_models,
             request_logger=request_logger,
