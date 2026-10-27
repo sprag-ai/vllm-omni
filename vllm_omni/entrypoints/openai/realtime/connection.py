@@ -29,7 +29,7 @@ from openai.types.chat import (
 from openai.types.chat.chat_completion_content_part_image_param import ImageURL
 from openai.types.chat.chat_completion_content_part_input_audio_param import InputAudio
 from openai.types.realtime.realtime_audio_config_output import Voice
-from openai.types.realtime.realtime_audio_input_turn_detection import SemanticVad, ServerVad
+from openai.types.realtime.realtime_audio_input_turn_detection import SemanticVad
 from openai.types.realtime.realtime_response_create_audio_output import OutputVoiceID
 from openai.types.realtime.realtime_response_create_mcp_tool import RealtimeResponseCreateMcpTool
 from openai.types.realtime.realtime_tools_config_union import Mcp
@@ -68,6 +68,7 @@ from vllm_omni.entrypoints.openai.realtime.session import (
     merge_session_config,
 )
 from vllm_omni.tracing import SessionTrace, capture_trace_headers
+from vllm_omni.entrypoints.openai.realtime.transcription import TranscriptionTurns, merge_transcription_config
 from vllm_omni.utils.audio import audio_chunk_sample_rate
 from vllm_omni.utils.audio_resample import StreamingAudioResampler
 from vllm_omni.utils.speakers import (
@@ -181,6 +182,7 @@ class OpenAIFullDuplexConnection:
         self._vad_backend_provider = vad_backend_provider
         self._semantic_vad_backend_provider = semantic_vad_backend_provider
         self._turn_detector: TurnDetector | None = None
+        self._transcription: TranscriptionTurns | None = None
         self._speech_item_id: str | None = None
         self._supported_speakers = self._load_supported_speakers()
 
@@ -245,6 +247,8 @@ class OpenAIFullDuplexConnection:
     async def _cleanup(self):
         self._connected = False
         await self._cancel_active_response()
+        if self._transcription is not None:
+            await self._transcription.close()
         logger.info("[realtime] connection closed, session_id=%s", self.session.session_id)
 
     # ------------------------------------------------------------------ #
@@ -297,6 +301,16 @@ class OpenAIFullDuplexConnection:
 
     async def _handle_session_update(self, event: types.SessionUpdateEvent):
         s = self.session
+        if isinstance(event.session, types.RealtimeTranscriptionSessionCreateRequest):
+            await self._handle_transcription_session_update(event)
+            return
+        if self._transcription is not None:
+            await self._send_error(
+                "The session type cannot change from transcription to realtime",
+                "invalid_request_error",
+                event_id=event.event_id,
+            )
+            return
         candidate_config = merge_session_config(s.config, event.session)
         # For watermarking, the OpenAI session model keeps it as an extra field for now
         session_extra = event.session.model_extra or {}
@@ -324,6 +338,49 @@ class OpenAIFullDuplexConnection:
             await self._send_error(str(exc), "unsupported_turn_detection", event_id=event.event_id)
             return
 
+        self._apply_turn_detection(turn_detection_config)
+        s.config = candidate_config
+        await self._send_session_updated()
+
+    async def _handle_transcription_session_update(self, event: types.SessionUpdateEvent):
+        s = self.session
+        if self._transcription is None and (s.items or s.active_response is not None):
+            await self._send_error(
+                "The session type cannot change to transcription once the conversation has items",
+                "invalid_request_error",
+                event_id=event.event_id,
+            )
+            return
+        current = self._transcription.config if self._transcription is not None else None
+        config = merge_transcription_config(current, event.session)
+        audio_input = config.audio.input if config.audio is not None else None
+        if audio_input is not None and not self._is_pcm16_24khz_format(audio_input.format):
+            await self._send_error(
+                "Only 24 kHz PCM16 input audio is supported", "unsupported_audio_format", event_id=event.event_id
+            )
+            return
+        try:
+            turn_detection_config = self._build_turn_detection_config(config, transcription=True)
+        except ValueError as exc:
+            await self._send_error(str(exc), "unsupported_turn_detection", event_id=event.event_id)
+            return
+
+        self._apply_turn_detection(turn_detection_config)
+        if self._transcription is None:
+            self._transcription = TranscriptionTurns(self, config)
+        else:
+            self._transcription.config = config
+        session_obj = config.model_dump(exclude_none=True)
+        session_obj.update(object="realtime.transcription_session", id=s.session_id, expires_at=int(s.expires_at))
+        await self._send_event(
+            types.SessionUpdatedEvent(
+                event_id=_gen_id("evt"),
+                type="session.updated",
+                session=session_obj,  # type: ignore[arg-type]
+            )
+        )
+
+    def _apply_turn_detection(self, turn_detection_config: TurnDetectionConfig | None) -> None:
         turn_detector = self._turn_detector
         if turn_detection_config is None:
             # Keep buffered audio available for manual commit or clear, but
@@ -349,9 +406,7 @@ class OpenAIFullDuplexConnection:
                     self._semantic_vad_backend_provider,
                 )
 
-        s.config = candidate_config
         self._turn_detector = turn_detector
-        await self._send_session_updated()
 
     def _sanitize_session_config(
         self,
@@ -421,7 +476,7 @@ class OpenAIFullDuplexConnection:
             logger.warning("Could not read the checkpoint's speaker list", exc_info=True)
             return set()
 
-    def _build_turn_detection_config(self, config: types.RealtimeSessionCreateRequest) -> TurnDetectionConfig | None:
+    def _build_turn_detection_config(self, config: Any, *, transcription: bool = False) -> TurnDetectionConfig | None:
         audio_input = config.audio.input if config.audio is not None else None
         turn_detection = audio_input.turn_detection if audio_input is not None else None
         if turn_detection is None:
@@ -437,8 +492,21 @@ class OpenAIFullDuplexConnection:
                     True if turn_detection.interrupt_response is None else turn_detection.interrupt_response
                 ),
             )
-        if not isinstance(turn_detection, ServerVad):
+        if getattr(turn_detection, "type", None) != "server_vad":
             raise ValueError("Only server_vad turn detection is supported")
+        if transcription:
+            # A transcription session transcribes each turn and never responds.
+            return TurnDetectionConfig(
+                threshold=0.5 if turn_detection.threshold is None else float(turn_detection.threshold),
+                prefix_padding_ms=(
+                    300 if turn_detection.prefix_padding_ms is None else int(turn_detection.prefix_padding_ms)
+                ),
+                silence_duration_ms=(
+                    500 if turn_detection.silence_duration_ms is None else int(turn_detection.silence_duration_ms)
+                ),
+                create_response=False,
+                interrupt_response=False,
+            )
 
         detector_config = TurnDetectionConfig(
             threshold=0.5 if turn_detection.threshold is None else float(turn_detection.threshold),
@@ -689,6 +757,11 @@ class OpenAIFullDuplexConnection:
             if len(s.input_audio_buffer) == 0:
                 return None
             audio = base64.b64encode(s.input_audio_buffer).decode("ascii")
+            if self._transcription is not None:
+                audio_seconds = len(s.input_audio_buffer) / (BYTES_PER_SAMPLE_PCM16 * SAMPLE_RATE_HZ)
+                s.input_audio_buffer.clear()
+                await self._transcription.commit(audio, audio_seconds, item_id)
+                return None
             item = types.RealtimeConversationItemUserMessage(
                 type="message",
                 role="user",
@@ -910,6 +983,13 @@ class OpenAIFullDuplexConnection:
 
     async def _handle_response_create(self, event: types.ResponseCreateEvent, *, replace_active: bool = False):
         s = self.session
+        if self._transcription is not None:
+            await self._send_error(
+                "response.create is not available on a transcription session",
+                "invalid_request_error",
+                event_id=event.event_id,
+            )
+            return
         if s.active_response is not None and not replace_active:
             # Only one response may write to the default conversation at a time.
             await self._send_error(
