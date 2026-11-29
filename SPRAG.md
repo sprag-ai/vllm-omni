@@ -1,8 +1,12 @@
 # The Sprag fork
 
-This is a fork of [vllm-project/vllm-omni](https://github.com/vllm-project/vllm-omni) carrying
-patches we need for serving symphony and rhythm. It exists because those patches are not ones we
-can land upstream: they encode our serving decisions, not general improvements.
+This is a fork of [vllm-project/vllm-omni](https://github.com/vllm-project/vllm-omni) carrying the
+patches our serving still needs from vllm-omni itself. Product behaviour belongs in
+[vllm-omni-plugins](https://github.com/sprag-ai/vllm-omni-plugins); the fork keeps generic extension
+points, the image build, and patches that have not yet moved to a plugin or landed upstream.
+
+`release/0.34` starts from upstream v0.34.0 with only what Rhythm needs. Other deployments stay on
+`release/0.32` until they move, and each carries over the patches it needs when it does.
 
 Everything here is sprag-only. Upstream has no file at this path and no workflow named
 `sprag-image-release.yml`, so syncing from upstream never conflicts with either.
@@ -16,7 +20,7 @@ Our code lives on a **release branch per upstream minor version**:
 
 ```
 main (upstream mirror)
-  └── release/0.30        <- every sprag patch for the v0.30 line; images are built from here
+  └── release/0.34        <- the sprag patches for the v0.34 line; images are built from here
         ├── feat/...      <- work in progress, merged in by PR
         └── feat/...
 ```
@@ -107,7 +111,8 @@ without a new commit, re-run the previous run from the Actions UI: it replays ag
 When upstream ships a new minor version, say v0.31.0:
 
 1. Sync `main` from upstream (fast-forward).
-2. Branch `release/0.31` from `main`, then carry the sprag patches over from the previous release branch.
+2. Branch `release/0.31` from `main`, then carry over only the sprag patches a deployment moving to it
+   still needs. A patch that a plugin now owns, or that upstream has landed, stays behind.
 3. Point `ARG BASE_IMAGE` in `docker/Dockerfile.cuda` at `vllm/vllm-openai:v0.31.0`. The image tag and
    package version follow automatically; no workflow edit and no IAM change.
 4. Keep the previous release branch until nothing pins its tags.
