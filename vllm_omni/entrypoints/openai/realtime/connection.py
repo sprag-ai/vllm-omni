@@ -67,8 +67,8 @@ from vllm_omni.entrypoints.openai.realtime.session import (
     _gen_id,
     merge_session_config,
 )
-from vllm_omni.tracing import SessionTrace, capture_trace_headers
 from vllm_omni.entrypoints.openai.realtime.transcription import TranscriptionTurns, merge_transcription_config
+from vllm_omni.tracing import SessionTrace, capture_trace_headers
 from vllm_omni.utils.audio import audio_chunk_sample_rate
 from vllm_omni.utils.audio_resample import StreamingAudioResampler
 from vllm_omni.utils.speakers import (
