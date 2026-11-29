@@ -215,3 +215,31 @@ def test_wan_egd_topology_and_deploy_wiring():
 def test_omni_pipelines_sorted_alphabetically():
     """OMNI_PIPELINES keys must stay sorted (case-insensitive) by model_type."""
     assert list(OMNI_PIPELINES) == sorted(OMNI_PIPELINES, key=str.lower)
+
+
+def test_config_resolution_loads_general_plugins_first(monkeypatch):
+    """A pipeline a general plugin registers is in the registry by the time a config is resolved."""
+    from vllm_omni import plugins
+    from vllm_omni.config import resolver
+
+    calls: list[str] = []
+
+    class ResolvedError(Exception):
+        pass
+
+    def create_from_model(*args, **kwargs):
+        calls.append("resolve")
+        raise ResolvedError
+
+    monkeypatch.setattr(plugins, "load_omni_general_plugins", lambda: calls.append("plugins"))
+    monkeypatch.setattr(resolver.StageConfigFactory, "create_from_model", create_from_model)
+    with pytest.raises(ResolvedError):
+        resolver.resolve_omni_config(
+            "org/model",
+            trust_remote_code=False,
+            deploy_config_path=None,
+            cli_overrides=None,
+            stage_overrides=None,
+            strategy_config_path=None,
+        )
+    assert calls == ["plugins", "resolve"]
