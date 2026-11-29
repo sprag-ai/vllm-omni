@@ -1,13 +1,13 @@
 name: Sprag PR GPU tests
 
-# pull_request_target reads this file from the base branch, so a PR cannot edit its own gate. A PR from a branch in
+# pull_request_target reads this file from the default branch, so a PR cannot edit its own gate. A PR from a branch in
 # this repository runs at once; one from a fork waits in the gpu-external environment for a maintainer's approval.
 on:
   pull_request_target:
     branches:
       - "release/**"
 
-# No id-token: the publisher's Workload Identity binding trusts any release/** ref, and this run carries the base ref.
+# No id-token: the publisher's Workload Identity binding trusts any release/** ref, and this run carries the default branch ref.
 permissions:
   contents: read
 
@@ -35,8 +35,8 @@ jobs:
 
       - name: Install
         run: |
-          # Triton builds its CUDA launcher with the system C compiler on first use; the runner image has none.
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gcc libc6-dev
+          # Triton builds its CUDA launcher with the system C compiler and Python headers on first use; the runner image has neither.
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gcc libc6-dev python3.12-dev
           version="$(sed -n 's|^ARG BASE_IMAGE=vllm/vllm-openai:v\([^@]*\).*$|\1|p' docker/Dockerfile.cuda | head -1)"
           [ -n "${version}" ] || { echo "::error::could not read the vLLM version from docker/Dockerfile.cuda"; exit 1; }
           uv venv --python 3.12
@@ -44,6 +44,9 @@ jobs:
           VLLM_OMNI_TARGET_DEVICE=cuda SETUPTOOLS_SCM_PRETEND_VERSION="${version}" uv pip install -e .
           uv pip install pytest==9.1.1 pytest-asyncio==1.4.0 pytest-mock==3.15.1 pytest-xdist==3.8.0 \
             pytest-subtests==0.15.0 pytest-shard==0.1.2
+
+      # GKE mounts the node's nvidia-smi under /usr/local/nvidia/bin, which the runner image leaves off PATH.
+      - run: echo /usr/local/nvidia/bin >> "${GITHUB_PATH}"
 
       - run: nvidia-smi
 
@@ -55,7 +58,8 @@ jobs:
           OMP_NUM_THREADS: "1"
         run: |
           mapfile -t changed < <(git diff --name-only --diff-filter=AM "${BASE_SHA}" HEAD -- 'tests/**/test_*.py')
-          uv run --no-sync python -m pytest -q -n auto -m "core_model and cpu" \
+          # -n auto counts the node's 48 CPUs, and 48 workers overrun the runner pod's 32Gi; it requests 8 CPUs.
+          uv run --no-sync python -m pytest -q -n 8 -m "core_model and cpu" \
             tests/core/sched tests/metrics tests/entrypoints/openai_api "${changed[@]}"
 
       # The single-L4 core set for the areas sprag patches, plus every test file the change adds or edits.
