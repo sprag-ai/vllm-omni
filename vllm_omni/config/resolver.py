@@ -222,6 +222,10 @@ def resolve_omni_config(
     strategy_config_path: str | None,
 ) -> OmniConfigResolution:
     """Resolve registry/deploy inputs through the single public entrypoint."""
+    # Out-of-tree pipelines register from general plugins, so the registry is complete only once they have loaded.
+    from vllm_omni.plugins import load_omni_general_plugins
+
+    load_omni_general_plugins()
     raw_overrides = dict(cli_overrides or {})
     scope_serve_stage_flags = raw_overrides.pop(SERVE_CLI_SCOPE_KEY, False)
     normalized_overrides = _convert_dataclasses_to_dict(raw_overrides)
