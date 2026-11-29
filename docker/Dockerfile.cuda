@@ -21,6 +21,8 @@ RUN apt-get update && \
 RUN mkdir -p ${COMMON_WORKDIR}/vllm-omni
 
 # Step 2: Copy vllm-omni code and install
+# setup.py pins the package version to this when set; the build context carries no git tags.
+ARG VLLM_OMNI_VERSION_OVERRIDE
 COPY . ${COMMON_WORKDIR}/vllm-omni
 RUN cd ${COMMON_WORKDIR}/vllm-omni && uv pip install --python "$(python3 -c 'import sys; print(sys.executable)')" --no-cache-dir \
     -r requirements/cuda-runtime.txt --override requirements/cuda-telemetry-overrides.txt \
@@ -59,5 +61,13 @@ ENV LD_LIBRARY_PATH="/opt/vllm-omni-cudnn/nvidia/cudnn/lib:${LD_LIBRARY_PATH:-/u
 RUN python3 -c "from vllm._version import __commit_id__, __version__; commit = (__commit_id__ or '').removeprefix('g'); assert len(commit) >= 8 and '${VLLM_PRECOMPILED_WHEEL_COMMIT}'.startswith(commit), __commit_id__; assert __version__ == '${VLLM_VERSION}', __version__"
 
 RUN ln -sf /usr/bin/python3 /usr/bin/python
+
+# The server VAD only reads its pinned Silero model from the HF cache, so offline pods need it baked in.
+RUN python3 -c "import hashlib; \
+from huggingface_hub import hf_hub_download; \
+from vllm_omni.engine.duplex.vad import SILERO_VAD_FILENAME, SILERO_VAD_REPO_ID, SILERO_VAD_REVISION, SILERO_VAD_SHA256; \
+path = hf_hub_download(SILERO_VAD_REPO_ID, SILERO_VAD_FILENAME, revision=SILERO_VAD_REVISION); \
+digest = hashlib.sha256(open(path, 'rb').read()).hexdigest(); \
+assert digest == SILERO_VAD_SHA256, f'{path}: sha256 {digest}'"
 
 ENTRYPOINT []
