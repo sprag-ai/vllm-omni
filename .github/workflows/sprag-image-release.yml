@@ -39,7 +39,9 @@ jobs:
           set -euo pipefail
           base="$(sed -n 's/^ARG BASE_IMAGE=\(.*\)$/\1/p' docker/Dockerfile.cuda | head -1)"
           [ -n "${base}" ] || { echo "::error::could not read ARG BASE_IMAGE from docker/Dockerfile.cuda"; exit 1; }
-          upstream="${base##*:}"
+          # The base may be pinned by digest (repo:tag@sha256:...); the version is the tag before it.
+          ref="${base%%@*}"
+          upstream="${ref##*:}"
           sha="$(git rev-parse --short=8 HEAD)"
           echo "base_image=${base}"           >> "${GITHUB_OUTPUT}"
           echo "tag=${upstream}-sprag.${sha}" >> "${GITHUB_OUTPUT}"
