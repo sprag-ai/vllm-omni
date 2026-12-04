@@ -23,8 +23,8 @@ class WatermarkFailureError(Exception):
     """Raised when a watermark backend fails."""
 
 
-# Errors a watermarker raises for one bad input; anything else is a bug and propagates.
-ITEM_ERRORS = (RuntimeError, TypeError, ValueError)
+# What vllm-omni has always turned into one request's watermark failure (see ``watermark_media``), unchanged here.
+REQUEST_FAILURES = (RuntimeError, TypeError, ValueError)
 
 
 class Watermarker(ABC, Generic[MediaT, RequestStateT]):
@@ -90,7 +90,7 @@ class Watermarker(ABC, Generic[MediaT, RequestStateT]):
                 continue
             try:
                 results.append(self.watermark_output(request_id, data, metadata))
-            except ITEM_ERRORS as error:
+            except REQUEST_FAILURES as error:
                 self.discard_request_state(request_id)
                 failed.add(request_id)
                 results.append(error)

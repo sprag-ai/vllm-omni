@@ -15,7 +15,7 @@ from vllm_omni.engine import OmniEngineCoreOutput
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.mm_outputs import MultimodalCompletionOutput, MultimodalPayload
 from vllm_omni.outputs.output_modality import OutputModalityNames
-from vllm_omni.watermarking.base import ITEM_ERRORS, Watermarker, WatermarkFailureError
+from vllm_omni.watermarking.base import REQUEST_FAILURES, Watermarker, WatermarkFailureError
 from vllm_omni.watermarking.converters import (
     MEDIA_CONVERTERS,
     media_to_tensor,
@@ -68,7 +68,7 @@ def watermark_media(
     try:
         watermarked = watermarker.watermark_output(request_id, _media_tensor(modality, data), metadata)
         return restore_media(watermarked, data, MEDIA_CONVERTERS[modality].restore)
-    except ITEM_ERRORS as error:
+    except REQUEST_FAILURES as error:
         raise WatermarkFailureError(f"invalid {modality.value} output") from error
 
 
@@ -161,7 +161,7 @@ def watermark_outputs(
                 continue
             try:
                 tensor = _media_tensor(modality, data)
-            except ITEM_ERRORS as error:
+            except REQUEST_FAILURES as error:
                 failures.setdefault(output.request_id, error)
                 continue
             metadata = _payload_metadata(modality, payload)
@@ -183,7 +183,7 @@ def watermark_outputs(
                 _store_result(
                     job.modality, job.payload, restore_media(result, job.data, MEDIA_CONVERTERS[job.modality].restore)
                 )
-            except (*ITEM_ERRORS, WatermarkFailureError) as error:
+            except (*REQUEST_FAILURES, WatermarkFailureError) as error:
                 failures[job.request_id] = error
 
     for request_id, error in failures.items():
