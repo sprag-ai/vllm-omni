@@ -119,6 +119,8 @@ class AudioSealWatermarker(AudioWatermarkerBase[_AudioSealState]):
         torch.accelerator.synchronize(device)
         peak = torch.accelerator.max_memory_allocated(device)
         ceiling = int(peak * _MEMORY_MARGIN)
+        # Profiling leaves cache fragmented across shapes; the ceiling only bounds reservations made after it.
+        torch.accelerator.empty_cache()
         free, _ = torch.accelerator.get_memory_info(device)
         needed = ceiling - torch.accelerator.memory_reserved(device)
         if needed > free:
