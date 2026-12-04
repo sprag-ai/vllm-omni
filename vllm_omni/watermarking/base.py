@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from threading import Lock
 from typing import ClassVar, Generic, TypeVar
@@ -21,6 +21,10 @@ AudioImplStateT = TypeVar("AudioImplStateT")
 
 class WatermarkFailureError(Exception):
     """Raised when a watermark backend fails."""
+
+
+# What vllm-omni has always turned into one request's watermark failure (see ``watermark_media``), unchanged here.
+REQUEST_FAILURES = (RuntimeError, TypeError, ValueError)
 
 
 class Watermarker(ABC, Generic[MediaT, RequestStateT]):
@@ -66,6 +70,31 @@ class Watermarker(ABC, Generic[MediaT, RequestStateT]):
         std_tensor = self._from_output(data, metadata)
         wm_tensor = self.watermark(request_id, std_tensor)
         return self._to_output(wm_tensor)
+
+    def watermark_output_batch(
+        self,
+        items: Sequence[tuple[str, torch.Tensor, Mapping[str, object]]],
+    ) -> list[torch.Tensor | Exception]:
+        """Watermark the generated tensors of one engine step, in order; see ``watermark_output``.
+
+        ``watermark_outputs`` makes one call per step, so an implementation can override this to share work
+        across requests. A request may appear more than once, its chunks in stream order. A failed item returns
+        its exception in place of a result and discards its request's state, so any later chunk of that request
+        in the same call fails too.
+        """
+        results: list[torch.Tensor | Exception] = []
+        failed: set[str] = set()
+        for request_id, data, metadata in items:
+            if request_id in failed:
+                results.append(RuntimeError(f"an earlier chunk of request {request_id} failed"))
+                continue
+            try:
+                results.append(self.watermark_output(request_id, data, metadata))
+            except REQUEST_FAILURES as error:
+                self.discard_request_state(request_id)
+                failed.add(request_id)
+                results.append(error)
+        return results
 
     def is_watermarked(self, data: MediaT) -> bool:
         """Return whether every batch item contains a watermark."""

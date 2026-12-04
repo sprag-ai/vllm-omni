@@ -84,3 +84,39 @@ def test_watermarker_discards_failed_request_state() -> None:
     assert watermarker.created[0].closed
     watermarker.close()
     assert all(state.closed for state in watermarker.created)
+
+
+def test_watermark_output_batch_fails_the_rest_of_a_failed_request() -> None:
+    """Ensure the default batch loops in order and a failed chunk fails its request's later chunks only."""
+    watermarker = NoopWatermarker()
+    watermarker._from_output = lambda data, metadata: bool(data.item())  # type: ignore[method-assign]
+    watermarker._to_output = lambda data: torch.tensor(data)  # type: ignore[method-assign]
+    items = [
+        ("request-1", torch.tensor(False), {}),
+        ("request-2", torch.tensor(True), {}),
+        ("request-1", torch.tensor(True), {}),
+    ]
+
+    results = watermarker.watermark_output_batch(items)
+
+    assert isinstance(results[0], ValueError)
+    assert torch.equal(results[1], torch.tensor(True))
+    assert isinstance(results[2], RuntimeError)
+    assert "request-1" not in watermarker._request_states
+    watermarker.close()
+
+
+def test_watermark_config_loads_plugins_before_validating(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure an algorithm registered by a general plugin validates, though the CLI parses before plugins load."""
+    import vllm_omni.plugins
+    from vllm_omni.config.watermarking import WatermarkConfig
+    from vllm_omni.watermarking import WATERMARKER_REGISTRY
+
+    def register() -> None:
+        monkeypatch.setitem(WATERMARKER_REGISTRY["audio"], "plugin_algorithm", NoopWatermarker)
+
+    monkeypatch.setattr(vllm_omni.plugins, "load_omni_general_plugins", register)
+
+    config = WatermarkConfig({"audio": {"algorithm": "plugin_algorithm"}})
+
+    assert config.modalities["audio"]["algorithm"] == "plugin_algorithm"

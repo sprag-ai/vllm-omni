@@ -34,6 +34,11 @@ class WatermarkConfig:
         return TypeAdapter(cls).validate_python(raw_config)
 
     def __post_init__(self) -> None:
+        if any(modality != TEXT_MODALITY for modality in self.modalities):
+            # General plugins may register algorithms, and the CLI validates this config before anything loads them.
+            from vllm_omni.plugins import load_omni_general_plugins
+
+            load_omni_general_plugins()
         for modality, modality_config in self.modalities.items():
             if modality == TEXT_MODALITY:
                 # Text watermarking is done at sampling time and implemented in vLLM, so we don't register

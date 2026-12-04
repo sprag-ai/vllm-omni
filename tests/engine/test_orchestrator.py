@@ -1266,6 +1266,9 @@ async def test_run_single_stage_diffusion(orchestrator_factory) -> None:
 async def test_request_watermarking(stage_type: str, watermarking: bool | None) -> None:
     watermarker = MagicMock()
     watermarker.watermark_output.side_effect = lambda _request_id, samples, _metadata: samples
+    watermarker.watermark_output_batch.side_effect = lambda items: [
+        watermarker.watermark_output(*item) for item in items
+    ]
 
     request = SimpleNamespace(request_id="r")
     params = SamplingParams(watermarking=watermarking)
@@ -4264,6 +4267,9 @@ async def test_stage_pool_watermark_cancellation_waits_before_abort() -> None:
 
     watermarker = MagicMock()
     watermarker.watermark_output.side_effect = watermark_output
+    watermarker.watermark_output_batch.side_effect = lambda items: [
+        watermarker.watermark_output(*item) for item in items
+    ]
     request_output = _build_request_output("r", finished=False)
     engine_output = OmniEngineCoreOutput(
         request_id="r",
