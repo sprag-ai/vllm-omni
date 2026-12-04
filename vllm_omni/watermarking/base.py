@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from threading import Lock
 from typing import ClassVar, Generic, TypeVar
@@ -21,6 +21,10 @@ AudioImplStateT = TypeVar("AudioImplStateT")
 
 class WatermarkFailureError(Exception):
     """Raised when a watermark backend fails."""
+
+
+# Errors a watermarker raises for one bad input; anything else is a bug and propagates.
+ITEM_ERRORS = (RuntimeError, TypeError, ValueError)
 
 
 class Watermarker(ABC, Generic[MediaT, RequestStateT]):
@@ -52,6 +56,49 @@ class Watermarker(ABC, Generic[MediaT, RequestStateT]):
             finally:
                 if not completed:
                     self._close_state(self._request_states.pop(request_id))
+
+    def watermark_batch(self, items: Sequence[tuple[str, MediaT]]) -> list[MediaT | Exception]:
+        """Watermark the next chunk of each request in ``items``, in order.
+
+        A request may appear more than once; its chunks are watermarked in the order given. A failed item
+        returns its exception in place of a result, and its request's state is discarded, so any later chunk
+        of that request in the same call fails too.
+        """
+        results: list[MediaT | Exception] = []
+        failed: set[str] = set()
+        for request_id, data in items:
+            if request_id in failed:
+                results.append(RuntimeError(f"an earlier chunk of request {request_id} failed"))
+                continue
+            try:
+                results.append(self.watermark(request_id, data))
+            except ITEM_ERRORS as error:
+                failed.add(request_id)
+                results.append(error)
+        return results
+
+    def watermark_output_batch(
+        self,
+        items: Sequence[tuple[str, torch.Tensor, Mapping[str, object]]],
+    ) -> list[torch.Tensor | Exception]:
+        """Watermark generated tensors using their output metadata; see ``watermark_batch``."""
+        results: list[torch.Tensor | Exception | None] = [None] * len(items)
+        converted: list[tuple[int, str, MediaT]] = []
+        for index, (request_id, data, metadata) in enumerate(items):
+            try:
+                converted.append((index, request_id, self._from_output(data, metadata)))
+            except ITEM_ERRORS as error:
+                self.discard_request_state(request_id)
+                results[index] = error
+        # A conversion failure fails the whole request, so none of its chunks in this call are watermarked.
+        failed = {items[index][0] for index, result in enumerate(results) if result is not None}
+        live = [(index, request_id, media) for index, request_id, media in converted if request_id not in failed]
+        for index, request_id, _ in converted:
+            if request_id in failed:
+                results[index] = RuntimeError(f"another chunk of request {request_id} failed")
+        for (index, _, _), result in zip(live, self.watermark_batch([(r, m) for _, r, m in live])):
+            results[index] = result if isinstance(result, Exception) else self._to_output(result)
+        return results  # type: ignore[return-value]
 
     def watermark_output(
         self,
@@ -174,19 +221,94 @@ class AudioWatermarkerBase(Watermarker[AudioTensor, _AudioRequestState[AudioImpl
         prepared = data if data.samples.shape[1] == 1 or self.supports_stereo else self._to_mono(data)
         return _AudioRequestState(data.samples.shape[1], self._new_audio_state(prepared))
 
+    def watermark_batch(self, items: Sequence[tuple[str, AudioTensor]]) -> list[AudioTensor | Exception]:
+        """Watermark the next chunk of each request in ``items``; see ``Watermarker.watermark_batch``.
+
+        Chunks are handed to ``_watermark_audio_batch`` in rounds: round ``k`` holds the ``k``-th chunk of
+        each request, so an implementation never sees two chunks of one request in the same call.
+        """
+        results: list[AudioTensor | Exception | None] = [None] * len(items)
+        rounds: list[list[tuple[int, str, AudioTensor, AudioTensor]]] = []
+        with self._lock, torch.inference_mode():
+            self._ensure_open()
+            seen: dict[str, int] = {}
+            for index, (request_id, data) in enumerate(items):
+                try:
+                    self._validate_type(data)
+                    if request_id not in self._request_states:
+                        self._request_states[request_id] = self._new_state(data)
+                    canonical, prepared = self._prepare_audio(data, self._request_states[request_id])
+                except ITEM_ERRORS as error:
+                    self._fail_request(request_id)
+                    results[index] = error
+                    continue
+                round_index = seen.get(request_id, 0)
+                seen[request_id] = round_index + 1
+                if round_index == len(rounds):
+                    rounds.append([])
+                rounds[round_index].append((index, request_id, canonical, prepared))
+
+            for chunks in rounds:
+                live = []
+                for index, request_id, canonical, prepared in chunks:
+                    if request_id in self._request_states:
+                        live.append((index, request_id, canonical, prepared))
+                    else:
+                        results[index] = RuntimeError(f"an earlier chunk of request {request_id} failed")
+                if not live:
+                    continue
+                outputs = self._watermark_audio_batch(
+                    [prepared for _, _, _, prepared in live],
+                    [self._request_states[request_id].audio_state for _, request_id, _, _ in live],
+                )
+                for (index, request_id, canonical, prepared), output in zip(live, outputs, strict=True):
+                    try:
+                        if isinstance(output, Exception):
+                            raise output
+                        results[index] = self._finish_audio(items[index][1], canonical, prepared, output)
+                    except ITEM_ERRORS as error:
+                        self._fail_request(request_id)
+                        results[index] = error
+        return results  # type: ignore[return-value]
+
+    def _fail_request(self, request_id: str) -> None:
+        """Drop a failed request's state; the caller holds the lock."""
+        state = self._request_states.pop(request_id, None)
+        if state is not None:
+            self._close_state(state)
+
     def _watermark(self, data: AudioTensor, state: _AudioRequestState[AudioImplStateT]) -> AudioTensor:
         """Prepare, watermark, and restore one audio chunk."""
-        source = data
-        data = self._canonicalize_audio(data)
-        self._validate_audio(data)
-        if data.samples.shape[1] != state.channels:
+        canonical, prepared = self._prepare_audio(data, state)
+        return self._finish_audio(data, canonical, prepared, self._watermark_audio(prepared, state.audio_state))
+
+    def _prepare_audio(
+        self,
+        data: AudioTensor,
+        state: _AudioRequestState[AudioImplStateT],
+    ) -> tuple[AudioTensor, AudioTensor]:
+        """Return the canonical chunk and the input the implementation watermarks."""
+        canonical = self._canonicalize_audio(data)
+        self._validate_audio(canonical)
+        if canonical.samples.shape[1] != state.channels:
             raise ValueError("audio channel count must remain stable within a stream")
-        prepared = data if state.channels == 1 or self.supports_stereo else self._to_mono(data)
-        watermarked = self._watermark_audio(prepared, state.audio_state)
+        prepared = canonical if state.channels == 1 or self.supports_stereo else self._to_mono(canonical)
+        return canonical, prepared
+
+    def _finish_audio(
+        self,
+        source: AudioTensor,
+        canonical: AudioTensor,
+        prepared: AudioTensor,
+        watermarked: AudioTensor,
+    ) -> AudioTensor:
+        """Restore a watermarked chunk to the caller's channel count and layout."""
         self._validate_output(prepared, watermarked)
-        if prepared is not data:
+        if prepared is not canonical:
             residual = watermarked.samples - prepared.samples
-            watermarked = AudioTensor(self._add_residual_with_headroom(data.samples, residual), data.sample_rate)
+            watermarked = AudioTensor(
+                self._add_residual_with_headroom(canonical.samples, residual), canonical.sample_rate
+            )
         return AudioTensor(watermarked.samples.reshape(source.samples.shape), watermarked.sample_rate)
 
     def _is_watermarked(self, data: AudioTensor) -> bool:
@@ -261,6 +383,23 @@ class AudioWatermarkerBase(Watermarker[AudioTensor, _AudioRequestState[AudioImpl
     @abstractmethod
     def _watermark_audio(self, data: AudioTensor, state: AudioImplStateT) -> AudioTensor:
         """Watermark normalized audio using its request state."""
+
+    def _watermark_audio_batch(
+        self,
+        data: Sequence[AudioTensor],
+        states: Sequence[AudioImplStateT],
+    ) -> list[AudioTensor | Exception]:
+        """Watermark one chunk from each of several distinct requests.
+
+        Override to share work across requests; the default watermarks each chunk on its own.
+        """
+        results: list[AudioTensor | Exception] = []
+        for chunk, state in zip(data, states, strict=True):
+            try:
+                results.append(self._watermark_audio(chunk, state))
+            except ITEM_ERRORS as error:
+                results.append(error)
+        return results
 
     @abstractmethod
     def _is_audio_watermarked(self, data: AudioTensor) -> bool:

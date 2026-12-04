@@ -1265,7 +1265,7 @@ async def test_run_single_stage_diffusion(orchestrator_factory) -> None:
 @pytest.mark.parametrize("watermarking", [None, True, False])
 async def test_request_watermarking(stage_type: str, watermarking: bool | None) -> None:
     watermarker = MagicMock()
-    watermarker.watermark_output.side_effect = lambda _request_id, samples, _metadata: samples
+    watermarker.watermark_output_batch.side_effect = lambda items: [samples for _, samples, _ in items]
 
     request = SimpleNamespace(request_id="r")
     params = SamplingParams(watermarking=watermarking)
@@ -1313,9 +1313,9 @@ async def test_request_watermarking(stage_type: str, watermarking: bool | None) 
 
     # Then ensure the watermarking behavior is as expected
     if watermarking is not False:
-        watermarker.watermark_output.assert_called_once()
+        watermarker.watermark_output_batch.assert_called_once()
     else:
-        watermarker.watermark_output.assert_not_called()
+        watermarker.watermark_output_batch.assert_not_called()
 
 
 class _OffsetAudioWatermarker(AudioWatermarkerBase[None]):
@@ -4254,16 +4254,16 @@ async def test_stage_pool_watermark_cancellation_waits_before_abort() -> None:
     release_worker = threading.Event()
     worker_finished = threading.Event()
 
-    def watermark_output(_request_id, samples, _metadata):
+    def watermark_output_batch(items):
         worker_started.set()
         try:
             release_worker.wait()
-            return samples
+            return [samples for _, samples, _ in items]
         finally:
             worker_finished.set()
 
     watermarker = MagicMock()
-    watermarker.watermark_output.side_effect = watermark_output
+    watermarker.watermark_output_batch.side_effect = watermark_output_batch
     request_output = _build_request_output("r", finished=False)
     engine_output = OmniEngineCoreOutput(
         request_id="r",
@@ -4302,7 +4302,7 @@ async def test_stage_pool_watermark_cancellation_waits_before_abort() -> None:
         await processing
     assert worker_finished.is_set()
     await aborting
-    watermarker.watermark_output.assert_called_once()
+    watermarker.watermark_output_batch.assert_called_once()
     watermarker.discard_request_state.assert_called_once_with("r")
 
 

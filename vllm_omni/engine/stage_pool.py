@@ -236,9 +236,10 @@ class StagePool:
         for modality, watermarker_types in cls._watermarker_registry.items():
             config = watermark_config.modalities.get(modality)
             if config is not None and modality == final_output_type:
-                # Algorithm already validated by WatermarkConfig, no need to do it again here
-                watermarkers[modality] = watermarker_types[cast(str, config[ALGORITHM_KEY])]()
-                logger.info("Initialized watermarker for modality %s", modality)
+                # Algorithm and options already validated by WatermarkConfig, no need to do it again here
+                options = {key: value for key, value in config.items() if key != ALGORITHM_KEY}
+                watermarkers[modality] = watermarker_types[cast(str, config[ALGORITHM_KEY])](**options)
+                logger.info("Initialized watermarker for modality %s with options %s", modality, options)
         return watermarkers
 
     DISPATCH_WAIT_TIMEOUT_S: float = 10.0

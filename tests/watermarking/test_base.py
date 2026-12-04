@@ -84,3 +84,16 @@ def test_watermarker_discards_failed_request_state() -> None:
     assert watermarker.created[0].closed
     watermarker.close()
     assert all(state.closed for state in watermarker.created)
+
+
+def test_watermark_batch_fails_later_chunks_of_a_failed_request() -> None:
+    """Ensure a failed chunk fails its request's later chunks without touching other requests."""
+    watermarker = NoopWatermarker()
+
+    results = watermarker.watermark_batch([("bad", False), ("good", True), ("bad", True)])
+
+    assert isinstance(results[0], ValueError)
+    assert results[1] is True
+    assert isinstance(results[2], RuntimeError)
+    assert len(watermarker.created) == 2
+    watermarker.close()

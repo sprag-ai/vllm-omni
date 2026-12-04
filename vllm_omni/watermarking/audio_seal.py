@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -10,7 +11,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.utils.import_utils import PlaceholderModule
 
-from vllm_omni.watermarking.base import AudioWatermarkerBase
+from vllm_omni.watermarking.base import ITEM_ERRORS, AudioWatermarkerBase
 from vllm_omni.watermarking.types import AudioTensor
 
 logger = init_logger(__name__)
@@ -24,6 +25,8 @@ except ImportError:
     loader = PlaceholderModule("audioseal")  # type: ignore[assignment]
 
 _GENERATOR_CARD = "audioseal_wm_streaming"
+# Streaming-state fields laid out [layers, batch, hidden]; every other tensor field is batch-first.
+_LSTM_STATE_FIELDS = frozenset({"previous_h", "previous_c"})
 
 
 @dataclass
@@ -41,13 +44,16 @@ class AudioSealWatermarker(AudioWatermarkerBase[_AudioSealState]):
 
     supports_stereo = False
 
-    def __init__(self) -> None:
-        """Load the streaming AudioSeal generator."""
+    def __init__(self, device: str = "cpu") -> None:
+        """Load the streaming AudioSeal generator onto ``device``, any value ``torch.device`` accepts."""
         super().__init__()
         if isinstance(loader, PlaceholderModule):
             raise ImportError("Audio watermarking requires `pip install 'vllm-omni[watermarking]'`")
-        logger.info("Loading AudioSeal watermark generator on CPU")
-        self._model = self._load_generator()
+        if not isinstance(device, str):
+            raise TypeError(f"AudioSeal device must be a string, got {type(device).__name__}")
+        self._device = torch.device(device)
+        logger.info("Loading AudioSeal watermark generator on %s", self._device)
+        self._model = self._load_generator().to(self._device)
         # Get the message bit length from the model card; this is usually 16
         card = loader.load_local_model_config(_GENERATOR_CARD)
         if card is None:
@@ -66,7 +72,7 @@ class AudioSealWatermarker(AudioWatermarkerBase[_AudioSealState]):
 
         original_device = data.samples.device
         original_dtype = data.samples.dtype
-        source = data.samples.to(device="cpu", dtype=torch.float32)
+        source = data.samples.to(device=self._device, dtype=torch.float32)
 
         # NOTE: AudioSeal >=0.2 accepts native-rate audio; we avoid resampling here to
         # avoid potential boundary artifacts across streamed chunks.
@@ -76,7 +82,7 @@ class AudioSealWatermarker(AudioWatermarkerBase[_AudioSealState]):
                 self._model.encoder.set_streaming_state(state.streaming_state)  # type: ignore[attr-defined]
             watermarked = self._model(
                 source,
-                message=state.message,
+                message=state.message.to(self._device),
             )
             state.streaming_state = self._model.encoder.get_streaming_state()  # type: ignore[attr-defined]
 
@@ -86,6 +92,70 @@ class AudioSealWatermarker(AudioWatermarkerBase[_AudioSealState]):
             samples=watermarked.to(device=original_device, dtype=original_dtype),
             sample_rate=data.sample_rate,
         )
+
+    def _watermark_audio_batch(
+        self,
+        data: Sequence[AudioTensor],
+        states: Sequence[_AudioSealState],
+    ) -> list[AudioTensor | Exception]:
+        """Run one generator forward per group of chunks whose length and streaming state can be stacked.
+
+        Per-call overhead dominates AudioSeal on short chunks, so a step's chunks from many requests share
+        one forward. A group's output equals watermarking each chunk on its own, up to float rounding.
+        """
+        results: list[AudioTensor | Exception | None] = [None] * len(data)
+        groups: dict[tuple[object, ...], list[int]] = {}
+        for index, (chunk, state) in enumerate(zip(data, states, strict=True)):
+            try:
+                self._validate_audioseal_input(chunk)
+                if chunk.samples.shape[0] != state.batch_size or chunk.sample_rate != state.sample_rate:
+                    raise ValueError("audio batch size and sample rate must remain stable within a stream")
+            except ITEM_ERRORS as error:
+                results[index] = error
+                continue
+            if state.batch_size != 1 or chunk.samples.shape[-1] == 0:
+                groups[("single", index)] = [index]
+                continue
+            signature = None if state.streaming_state is None else _state_signature(state.streaming_state)
+            groups.setdefault((chunk.samples.shape[-1], chunk.sample_rate, signature), []).append(index)
+
+        for indices in groups.values():
+            if len(indices) == 1:
+                index = indices[0]
+                try:
+                    results[index] = self._watermark_audio(data[index], states[index])
+                except ITEM_ERRORS as error:
+                    results[index] = error
+                continue
+            group_states = [states[index] for index in indices]
+            try:
+                marked = self._watermark_group([data[index] for index in indices], group_states)
+            except ITEM_ERRORS as error:
+                for index in indices:
+                    results[index] = error
+                continue
+            for index, samples in zip(indices, marked, strict=True):
+                results[index] = AudioTensor(samples, data[index].sample_rate)
+        return results  # type: ignore[return-value]
+
+    def _watermark_group(self, chunks: Sequence[AudioTensor], states: Sequence[_AudioSealState]) -> list[torch.Tensor]:
+        """Watermark equal-length mono chunks with stackable streaming states in one forward."""
+        source = torch.cat([chunk.samples for chunk in chunks]).to(device=self._device, dtype=torch.float32)
+        message = torch.cat([state.message for state in states]).to(self._device)
+        with self._model.streaming(len(chunks)):
+            if states[0].streaming_state is not None:
+                stacked = _stack_states([cast(dict[str, object], state.streaming_state) for state in states])
+                self._model.encoder.set_streaming_state(stacked)  # type: ignore[attr-defined]
+            watermarked = self._model(source, message=message)
+            new_states = _split_state(self._model.encoder.get_streaming_state(), len(chunks))  # type: ignore[attr-defined]
+        watermarked = self._add_residual_with_headroom(source, watermarked - source)
+        # States advance only once the whole group has succeeded.
+        for state, new_state in zip(states, new_states, strict=True):
+            state.streaming_state = new_state
+        return [
+            watermarked[index : index + 1].to(device=chunk.samples.device, dtype=chunk.samples.dtype)
+            for index, chunk in enumerate(chunks)
+        ]
 
     def _new_audio_state(self, data: AudioTensor) -> _AudioSealState:
         """Create a deterministic random message for an AudioSeal stream."""
@@ -147,3 +217,48 @@ class AudioSealWatermarker(AudioWatermarkerBase[_AudioSealState]):
             )
         detector.eval()
         return detector
+
+
+def _batch_dim(field: str) -> int:
+    return 1 if field in _LSTM_STATE_FIELDS else 0
+
+
+def _state_signature(state: dict[str, object]) -> tuple[object, ...]:
+    """What must match for streaming states to stack: tensor shapes off the batch dim and scalar fields."""
+    signature: list[object] = []
+    for prefix in sorted(state):
+        for field, value in sorted(vars(state[prefix]).items()):
+            if isinstance(value, torch.Tensor):
+                shape = list(value.shape)
+                shape.pop(_batch_dim(field))
+                signature.append((prefix, field, tuple(shape), value.dtype))
+            else:
+                signature.append((prefix, field, value))
+    return tuple(signature)
+
+
+def _stack_states(states: Sequence[dict[str, object]]) -> dict[str, object]:
+    """Concatenate per-request streaming states along each field's batch dim."""
+    stacked: dict[str, object] = {}
+    for prefix, first in states[0].items():
+        merged = type(first).__new__(type(first))
+        for field, value in vars(first).items():
+            if isinstance(value, torch.Tensor):
+                value = torch.cat([vars(state[prefix])[field] for state in states], dim=_batch_dim(field))
+            setattr(merged, field, value)
+        stacked[prefix] = merged
+    return stacked
+
+
+def _split_state(state: dict[str, object], count: int) -> list[dict[str, object]]:
+    """Invert ``_stack_states`` for ``count`` single-item states."""
+    parts: list[dict[str, object]] = [{} for _ in range(count)]
+    for prefix, merged in state.items():
+        for index, part in enumerate(parts):
+            item = type(merged).__new__(type(merged))
+            for field, value in vars(merged).items():
+                if isinstance(value, torch.Tensor):
+                    value = value.narrow(_batch_dim(field), index, 1).contiguous()
+                setattr(item, field, value)
+            part[prefix] = item
+    return parts

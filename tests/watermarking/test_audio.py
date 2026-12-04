@@ -9,6 +9,7 @@ import soundfile
 import torch
 from vllm.utils.import_utils import PlaceholderModule
 
+from vllm_omni.config.watermarking import WatermarkConfig
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.output_modality import OutputModalityNames
 from vllm_omni.watermarking import AudioSealWatermarker, AudioTensor, AudioWatermarkerBase, audio_seal
@@ -298,3 +299,119 @@ def test_audioseal_is_deterministic_across_interleaved_requests() -> None:
     assert all(torch.equal(torch.cat(interleaved[request_id], dim=-1), expected[request_id]) for request_id in sources)
     assert torch.equal(torch.random.get_rng_state(), rng_state)
     watermarker.close()
+
+
+class _BatchRecordingAudioWatermarker(_RecordingAudioWatermarker):
+    """Record which chunks each batched call receives."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.batch_lengths: list[list[int]] = []
+
+    def _watermark_audio_batch(self, data, states):
+        self.batch_lengths.append([chunk.samples.shape[-1] for chunk in data])
+        return super()._watermark_audio_batch(data, states)
+
+
+def test_audio_watermark_batch_keeps_each_request_in_order() -> None:
+    """Ensure repeated request ids are split across rounds and results keep the input order."""
+    watermarker = _BatchRecordingAudioWatermarker()
+    items = [
+        ("request-1", AudioTensor(torch.zeros(10), TEST_SAMPLE_RATE)),
+        ("request-2", AudioTensor(torch.zeros(20), TEST_SAMPLE_RATE)),
+        ("request-1", AudioTensor(torch.zeros(30), TEST_SAMPLE_RATE)),
+    ]
+
+    results = watermarker.watermark_batch(items)
+
+    assert [result.samples.shape for result in results] == [(10,), (20,), (30,)]
+    assert watermarker.batch_lengths == [[10, 20], [30]]
+    watermarker.close()
+
+
+def test_watermark_outputs_batches_one_step_across_requests() -> None:
+    """Ensure every audio payload of one step reaches the watermarker in a single batched call."""
+    watermarker = _BatchRecordingAudioWatermarker()
+    outputs = [
+        OmniRequestOutput.from_diffusion(
+            request_id=f"request-{length}",
+            images=[],
+            multimodal_output={"audio": np.zeros(length, dtype=np.float32), "audio_sample_rate": TEST_SAMPLE_RATE},
+            final_output_type="audio",
+        )
+        for length in (100, 200, 300)
+    ]
+
+    assert watermark_outputs(outputs, {"audio": watermarker}) == set()
+    assert watermarker.batch_lengths == [[100, 200, 300]]
+    assert [output.multimodal_output["audio"].shape for output in outputs] == [(100,), (200,), (300,)]
+
+
+def test_watermark_config_validates_algorithm_options() -> None:
+    """Ensure modality options must be constructor arguments of the algorithm's watermarker."""
+    config = WatermarkConfig({"audio": {"algorithm": "audioseal", "device": "cuda"}})
+    assert config.modalities["audio"]["device"] == "cuda"
+
+    with pytest.raises(ValueError, match="unsupported options devcie"):
+        WatermarkConfig({"audio": {"algorithm": "audioseal", "devcie": "cuda"}})
+
+
+def _batched_matches_sequential(device: str) -> None:
+    """Watermark interleaved requests with mixed chunk lengths batched and one chunk at a time; compare."""
+    sample_rate = 24_000
+    # One codec frame, then a longer chunk, then a remainder: the Qwen3-TTS streaming pattern.
+    frame = 1_920
+    plans = {f"request-{seed}": [frame, 5 * frame, (seed + 1) * frame] for seed in range(2)}
+    plans["request-short"] = [frame, 2 * frame]
+    sources = {
+        request_id: torch.randn((1, 1, sum(sizes)), generator=torch.Generator().manual_seed(index)) * 0.05
+        for index, (request_id, sizes) in enumerate(plans.items())
+    }
+    chunks = {request_id: sources[request_id].split(plans[request_id], dim=-1) for request_id in plans}
+    steps = [
+        [
+            (request_id, AudioTensor(chunks[request_id][step], sample_rate))
+            for request_id in plans
+            if step < len(chunks[request_id])
+        ]
+        for step in range(max(map(len, chunks.values())))
+    ]
+
+    sequential = AudioSealWatermarker(device=device)
+    batched = AudioSealWatermarker(device=device)
+    try:
+        expected = {request_id: [] for request_id in plans}
+        actual = {request_id: [] for request_id in plans}
+        for step in steps:
+            for request_id, data in step:
+                expected[request_id].append(sequential.watermark(request_id, data).samples)
+            for (request_id, _), result in zip(step, batched.watermark_batch(step), strict=True):
+                assert not isinstance(result, Exception), result
+                actual[request_id].append(result.samples)
+        for request_id in plans:
+            watermarked = torch.cat(actual[request_id], dim=-1)
+            assert watermarked.device == sources[request_id].device
+            torch.testing.assert_close(watermarked, torch.cat(expected[request_id], dim=-1), atol=1e-3, rtol=0)
+        assert batched.is_watermarked(AudioTensor(torch.cat(actual["request-0"], dim=-1), sample_rate))
+    finally:
+        sequential.close()
+        batched.close()
+
+
+@pytest.mark.local_model
+@pytest.mark.slow
+@pytest.mark.tts
+def test_audioseal_batched_matches_sequential_on_cpu() -> None:
+    """Ensure batching streams across requests leaves every request's watermark unchanged."""
+    pytest.importorskip("audioseal")
+    _batched_matches_sequential("cpu")
+
+
+@pytest.mark.local_model
+@pytest.mark.slow
+@pytest.mark.tts
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_audioseal_batched_matches_sequential_on_cuda() -> None:
+    """Ensure the generator on CUDA returns CPU audio that matches per-chunk watermarking."""
+    pytest.importorskip("audioseal")
+    _batched_matches_sequential("cuda")

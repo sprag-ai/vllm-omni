@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import inspect
 from collections.abc import Mapping
 from dataclasses import field
 
@@ -11,7 +12,9 @@ from vllm_omni.watermarking import WATERMARKER_REGISTRY
 
 ALGORITHM_KEY = "algorithm"
 TEXT_MODALITY = "text"
-WATERMARK_CONFIG_EXAMPLE = '{"strict": false, "modalities": {"<modality>": {"algorithm": "<algorithm>"}}}'
+WATERMARK_CONFIG_EXAMPLE = (
+    '{"strict": false, "modalities": {"<modality>": {"algorithm": "<algorithm>", "<option>": "<value>"}}}'
+)
 
 
 @config
@@ -48,4 +51,17 @@ class WatermarkConfig:
                 valid_algorithms = ", ".join(sorted(registered_algorithms))
                 raise ValueError(
                     f"unsupported watermark algorithm {algorithm} for {modality}; supported: {valid_algorithms}"
+                )
+            # Every other key is a constructor argument of the algorithm's watermarker.
+            accepted = {
+                name
+                for name, parameter in inspect.signature(registered_algorithms[algorithm]).parameters.items()
+                if parameter.kind in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY)
+            }
+            unknown = sorted(set(modality_config) - accepted - {ALGORITHM_KEY})
+            if unknown:
+                valid_options = ", ".join(sorted(accepted)) or "none"
+                raise ValueError(
+                    f"unsupported options {', '.join(unknown)} for {modality} watermark algorithm {algorithm}; "
+                    f"supported: {valid_options}"
                 )
