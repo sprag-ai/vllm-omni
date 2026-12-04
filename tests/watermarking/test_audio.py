@@ -135,6 +135,36 @@ def test_watermark_outputs_reports_failed_requests() -> None:
     assert watermarker.to_wm_shapes == [torch.Size((1, 1, 100))]
 
 
+class _StepRecordingAudioWatermarker(_RecordingAudioWatermarker):
+    """Record the request ids each step-batch call receives."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.batches: list[list[str]] = []
+
+    def watermark_output_batch(self, items):
+        self.batches.append([request_id for request_id, _, _ in items])
+        return super().watermark_output_batch(items)
+
+
+def test_watermark_outputs_batches_one_step_across_requests() -> None:
+    """Ensure every audio payload of one step reaches the watermarker in a single batched call."""
+    watermarker = _StepRecordingAudioWatermarker()
+    outputs = [
+        OmniRequestOutput.from_diffusion(
+            request_id=f"request-{length}",
+            images=[],
+            multimodal_output={"audio": np.zeros(length, dtype=np.float32), "audio_sample_rate": TEST_SAMPLE_RATE},
+            final_output_type="audio",
+        )
+        for length in (100, 200, 300)
+    ]
+
+    assert watermark_outputs(outputs, {"audio": watermarker}) == set()
+    assert watermarker.batches == [["request-100", "request-200", "request-300"]]
+    assert [output.multimodal_output["audio"].shape for output in outputs] == [(100,), (200,), (300,)]
+
+
 def test_missing_audioseal_names_install_extra(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ensure missing AudioSeal reports the required install extra."""
     monkeypatch.setattr(audio_seal, "loader", PlaceholderModule("audioseal"))
