@@ -25,6 +25,13 @@ except ImportError:
     loader = PlaceholderModule("audioseal")  # type: ignore[assignment]
 
 _GENERATOR_CARD = "audioseal_wm_streaming"
+# Torch-compiled AudioSeal streams chunks in multiples of this many samples.
+_CHUNK_QUANTUM = 320
+# Headroom over the profiled peak for allocator fragmentation across chunk shapes.
+_MEMORY_MARGIN = 1.25
+# Memory ceilings of every AudioSeal generator in this process, by CUDA device index.
+_CUDA_CEILINGS: dict[int, list[int]] = {}
+_PROFILE_SAMPLE_RATE = 24_000
 # Streaming-state fields laid out [layers, batch, hidden]; every other tensor field is batch-first.
 _LSTM_STATE_FIELDS = frozenset({"previous_h", "previous_c"})
 
@@ -44,14 +51,28 @@ class AudioSealWatermarker(AudioWatermarkerBase[_AudioSealState]):
 
     supports_stereo = False
 
-    def __init__(self, device: str = "cpu") -> None:
-        """Load the streaming AudioSeal generator onto ``device``, any value ``torch.device`` accepts."""
+    def __init__(self, device: str = "cpu", max_batch_samples: int = 1_048_576, max_batch_items: int = 64) -> None:
+        """Load the streaming AudioSeal generator onto ``device``, any value ``torch.device`` accepts.
+
+        One forward watermarks at most ``max_batch_items`` chunks totalling at most ``max_batch_samples``
+        samples; larger groups run as several forwards. Activation memory grows with both, about 3 KiB per
+        sample and 1.3 MiB per chunk. On CUDA the generator profiles its largest forward at startup and caps
+        this process's allocations on the device at that peak plus headroom, and fails if the device lacks the
+        free memory. A forward that still runs out of memory is retried in halves.
+        """
         super().__init__()
         if isinstance(loader, PlaceholderModule):
             raise ImportError("Audio watermarking requires `pip install 'vllm-omni[watermarking]'`")
         if not isinstance(device, str):
             raise TypeError(f"AudioSeal device must be a string, got {type(device).__name__}")
+        for name, value in (("max_batch_samples", max_batch_samples), ("max_batch_items", max_batch_items)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"AudioSeal {name} must be a positive integer, got {value!r}")
+        if max_batch_samples < _CHUNK_QUANTUM:
+            raise ValueError(f"AudioSeal max_batch_samples must be at least {_CHUNK_QUANTUM}")
         self._device = torch.device(device)
+        self._max_batch_samples = max_batch_samples
+        self._max_batch_items = max_batch_items
         logger.info("Loading AudioSeal watermark generator on %s", self._device)
         self._model = self._load_generator().to(self._device)
         # Get the message bit length from the model card; this is usually 16
@@ -61,6 +82,63 @@ class AudioSealWatermarker(AudioWatermarkerBase[_AudioSealState]):
         self._message_bits = card.nbits
         # Detector isn't needed at inference time, but is convenient for testing etc, so we defer loading
         self._detector: AudioSealDetector | None = None
+        self._ceiling: int | None = None
+        if self._device.type == "cuda":
+            self._reserve_cuda_memory()
+
+    def _reserve_cuda_memory(self) -> None:
+        """Profile the largest forward the batch limits allow and cap this process's allocations to fit it.
+
+        Peak memory is roughly linear in samples and chunks, so it peaks where both limits bind; a grid of
+        chunk lengths covers the per-length variation around that point.
+        """
+        device = (
+            self._device
+            if self._device.index is not None
+            else torch.device("cuda", torch.accelerator.current_device_index())
+        )
+        self._device = device
+        saturating = max(
+            _CHUNK_QUANTUM, self._max_batch_samples // self._max_batch_items // _CHUNK_QUANTUM * _CHUNK_QUANTUM
+        )
+        lengths = {saturating, self._max_batch_samples // _CHUNK_QUANTUM * _CHUNK_QUANTUM}
+        length = _CHUNK_QUANTUM
+        while length <= self._max_batch_samples:
+            lengths.add(length)
+            length *= 2
+        torch.accelerator.synchronize(device)
+        torch.accelerator.reset_peak_memory_stats(device)
+        with torch.inference_mode():
+            for length in sorted(lengths):
+                count = max(1, min(self._max_batch_items, self._max_batch_samples // length))
+                chunks = [AudioTensor(torch.zeros(1, 1, length), _PROFILE_SAMPLE_RATE)] * count
+                states = [self._new_audio_state(chunks[0]) for _ in range(count)]
+                # The second forward runs with stacked streaming state, as every chunk after a stream's first does.
+                for _ in range(2):
+                    self._watermark_group(chunks, states)
+        torch.accelerator.synchronize(device)
+        peak = torch.accelerator.max_memory_allocated(device)
+        ceiling = int(peak * _MEMORY_MARGIN)
+        free, _ = torch.accelerator.get_memory_info(device)
+        needed = ceiling - torch.accelerator.memory_reserved(device)
+        if needed > free:
+            raise RuntimeError(
+                f"AudioSeal needs {needed / 2**30:.2f} GiB more on {device} but {free / 2**30:.2f} GiB is free; "
+                "lower max_batch_samples or max_batch_items, or lower the stages' gpu_memory_utilization"
+            )
+        self._ceiling = ceiling
+        ceilings = _CUDA_CEILINGS.setdefault(device.index, [])
+        ceilings.append(ceiling)
+        _apply_ceiling(device)
+        logger.info(
+            "AudioSeal on %s: profiled peak %.2f GiB, process memory ceiling %.2f GiB "
+            "(max_batch_samples=%d, max_batch_items=%d)",
+            device,
+            peak / 2**30,
+            sum(_CUDA_CEILINGS[device.index]) / 2**30,
+            self._max_batch_samples,
+            self._max_batch_items,
+        )
 
     def _watermark_audio(self, data: AudioTensor, state: _AudioSealState) -> AudioTensor:
         """Watermark one chunk using retained AudioSeal state."""
@@ -72,26 +150,24 @@ class AudioSealWatermarker(AudioWatermarkerBase[_AudioSealState]):
 
         original_device = data.samples.device
         original_dtype = data.samples.dtype
-        source = data.samples.to(device=self._device, dtype=torch.float32)
+        message = state.message.to(self._device)
+        # A chunk over the batch limit streams through in pieces, so one forward never exceeds the profiled peak.
+        step = max(_CHUNK_QUANTUM, self._max_batch_samples // state.batch_size // _CHUNK_QUANTUM * _CHUNK_QUANTUM)
+        pieces = []
+        for piece in data.samples.split(step, dim=-1):
+            source = piece.to(device=self._device, dtype=torch.float32)
+            # NOTE: AudioSeal >=0.2 accepts native-rate audio; we avoid resampling here to
+            # avoid potential boundary artifacts across streamed chunks.
+            # Furthermore, streaming handles whole / chunked output with comparable measured throughput
+            with self._model.streaming(state.batch_size):
+                if state.streaming_state is not None:
+                    self._model.encoder.set_streaming_state(state.streaming_state)  # type: ignore[attr-defined]
+                watermarked = self._model(source, message=message)
+                state.streaming_state = _own_state(self._model.encoder.get_streaming_state())  # type: ignore[attr-defined]
+            watermarked = self._add_residual_with_headroom(source, watermarked - source)
+            pieces.append(watermarked.to(device=original_device, dtype=original_dtype))
 
-        # NOTE: AudioSeal >=0.2 accepts native-rate audio; we avoid resampling here to
-        # avoid potential boundary artifacts across streamed chunks.
-        # Furthermore, streaming handles whole / chunked output with comparable measured throughput
-        with self._model.streaming(state.batch_size):
-            if state.streaming_state is not None:
-                self._model.encoder.set_streaming_state(state.streaming_state)  # type: ignore[attr-defined]
-            watermarked = self._model(
-                source,
-                message=state.message.to(self._device),
-            )
-            state.streaming_state = self._model.encoder.get_streaming_state()  # type: ignore[attr-defined]
-
-        watermarked = self._add_residual_with_headroom(source, watermarked - source)
-
-        return AudioTensor(
-            samples=watermarked.to(device=original_device, dtype=original_dtype),
-            sample_rate=data.sample_rate,
-        )
+        return AudioTensor(samples=torch.cat(pieces, dim=-1), sample_rate=data.sample_rate)
 
     def _watermark_audio_batch(
         self,
@@ -127,16 +203,41 @@ class AudioSealWatermarker(AudioWatermarkerBase[_AudioSealState]):
                 except ITEM_ERRORS as error:
                     results[index] = error
                 continue
-            group_states = [states[index] for index in indices]
-            try:
-                marked = self._watermark_group([data[index] for index in indices], group_states)
-            except ITEM_ERRORS as error:
-                for index in indices:
-                    results[index] = error
-                continue
-            for index, samples in zip(indices, marked, strict=True):
-                results[index] = AudioTensor(samples, data[index].sample_rate)
+            length = data[indices[0]].samples.shape[-1]
+            per_forward = max(1, min(self._max_batch_items, self._max_batch_samples // length))
+            for start in range(0, len(indices), per_forward):
+                batch = indices[start : start + per_forward]
+                try:
+                    marked = self._watermark_bounded(
+                        [data[index] for index in batch], [states[index] for index in batch]
+                    )
+                except ITEM_ERRORS as error:
+                    for index in batch:
+                        results[index] = error
+                    continue
+                for index, samples in zip(batch, marked, strict=True):
+                    results[index] = AudioTensor(samples, data[index].sample_rate)
         return results  # type: ignore[return-value]
+
+    def _watermark_bounded(
+        self, chunks: Sequence[AudioTensor], states: Sequence[_AudioSealState]
+    ) -> list[torch.Tensor]:
+        """Watermark a group in one forward, retrying in halves when the device runs out of memory."""
+        try:
+            return self._watermark_group(chunks, states)
+        except torch.OutOfMemoryError:
+            if len(chunks) == 1:
+                raise
+        # Retried outside the handler: the traceback would keep the failed forward's activations alive.
+        logger.warning(
+            "AudioSeal ran out of memory on %d chunks of %d samples; retrying in halves",
+            len(chunks),
+            chunks[0].samples.shape[-1],
+        )
+        half = len(chunks) // 2
+        return self._watermark_bounded(chunks[:half], states[:half]) + self._watermark_bounded(
+            chunks[half:], states[half:]
+        )
 
     def _watermark_group(self, chunks: Sequence[AudioTensor], states: Sequence[_AudioSealState]) -> list[torch.Tensor]:
         """Watermark equal-length mono chunks with stackable streaming states in one forward."""
@@ -185,6 +286,13 @@ class AudioSealWatermarker(AudioWatermarkerBase[_AudioSealState]):
         if data.samples.shape[1] != 1:
             raise ValueError("AudioSeal implementation requires mono audio")
 
+    def _close(self) -> None:
+        """Return this generator's share of the process memory ceiling."""
+        if self._ceiling is not None:
+            _CUDA_CEILINGS[self._device.index].remove(self._ceiling)
+            _apply_ceiling(self._device)
+            self._ceiling = None
+
     def _close_audio_state(self, state: _AudioSealState) -> None:
         """Discard retained AudioSeal streaming state."""
         state.streaming_state = None
@@ -219,6 +327,13 @@ class AudioSealWatermarker(AudioWatermarkerBase[_AudioSealState]):
         return detector
 
 
+def _apply_ceiling(device: torch.device) -> None:
+    """Cap this process's allocations on ``device`` at the summed ceilings of its AudioSeal generators."""
+    ceilings = _CUDA_CEILINGS.get(device.index) or []
+    _, total = torch.accelerator.get_memory_info(device)
+    torch.cuda.set_per_process_memory_fraction(min(1.0, sum(ceilings) / total) if ceilings else 1.0, device)
+
+
 def _batch_dim(field: str) -> int:
     return 1 if field in _LSTM_STATE_FIELDS else 0
 
@@ -250,15 +365,30 @@ def _stack_states(states: Sequence[dict[str, object]]) -> dict[str, object]:
     return stacked
 
 
+def _own_state(state: dict[str, object]) -> dict[str, object]:
+    """Copy streaming-state tensors out of the forward's activation buffers.
+
+    ``get_streaming_state`` returns views; retaining them pins the chunk's whole activation storage, tens of MiB
+    per request, between chunks.
+    """
+    owned: dict[str, object] = {}
+    for prefix, module_state in state.items():
+        item = type(module_state).__new__(type(module_state))
+        for field, value in vars(module_state).items():
+            setattr(item, field, value.clone() if isinstance(value, torch.Tensor) else value)
+        owned[prefix] = item
+    return owned
+
+
 def _split_state(state: dict[str, object], count: int) -> list[dict[str, object]]:
-    """Invert ``_stack_states`` for ``count`` single-item states."""
+    """Invert ``_stack_states`` for ``count`` single-item states, each owning its storage."""
     parts: list[dict[str, object]] = [{} for _ in range(count)]
     for prefix, merged in state.items():
         for index, part in enumerate(parts):
             item = type(merged).__new__(type(merged))
             for field, value in vars(merged).items():
                 if isinstance(value, torch.Tensor):
-                    value = value.narrow(_batch_dim(field), index, 1).contiguous()
+                    value = value.narrow(_batch_dim(field), index, 1).clone()
                 setattr(item, field, value)
             part[prefix] = item
     return parts

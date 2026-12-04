@@ -415,3 +415,158 @@ def test_audioseal_batched_matches_sequential_on_cuda() -> None:
     """Ensure the generator on CUDA returns CPU audio that matches per-chunk watermarking."""
     pytest.importorskip("audioseal")
     _batched_matches_sequential("cuda")
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"max_batch_samples": 0}, "max_batch_samples must be a positive integer"),
+        ({"max_batch_items": True}, "max_batch_items must be a positive integer"),
+        ({"max_batch_samples": 319}, "max_batch_samples must be at least 320"),
+    ],
+)
+def test_audioseal_rejects_invalid_batch_limits(options: dict[str, object], message: str) -> None:
+    """Ensure batch limits are validated before the generator loads."""
+    pytest.importorskip("audioseal")
+    with pytest.raises(ValueError, match=message):
+        AudioSealWatermarker(**options)
+
+
+def _steps(request_count: int, lengths: list[int], sample_rate: int = 24_000) -> list[list[tuple[str, AudioTensor]]]:
+    """One step per chunk length, each carrying the next chunk of every request."""
+    generator = torch.Generator().manual_seed(0)
+    return [
+        [
+            (f"request-{index}", AudioTensor(torch.randn((1, 1, length), generator=generator) * 0.05, sample_rate))
+            for index in range(request_count)
+        ]
+        for length in lengths
+    ]
+
+
+def _record_groups(watermarker: AudioSealWatermarker, monkeypatch: pytest.MonkeyPatch, fail_above: int | None = None):
+    """Record the chunk count of every generator forward; optionally run out of memory above a count."""
+    sizes: list[int] = []
+    forward = watermarker._watermark_group
+
+    def recording(chunks, states):
+        sizes.append(len(chunks))
+        if fail_above is not None and len(chunks) > fail_above:
+            raise torch.OutOfMemoryError("simulated")
+        return forward(chunks, states)
+
+    monkeypatch.setattr(watermarker, "_watermark_group", recording)
+    return sizes
+
+
+def _assert_matches_unbatched(steps, results_by_step) -> None:
+    reference = AudioSealWatermarker()
+    try:
+        for step, results in zip(steps, results_by_step, strict=True):
+            for (request_id, data), result in zip(step, results, strict=True):
+                assert not isinstance(result, Exception), result
+                expected = reference.watermark(request_id, data).samples
+                torch.testing.assert_close(result.samples, expected, atol=1e-3, rtol=0)
+    finally:
+        reference.close()
+
+
+@pytest.mark.local_model
+@pytest.mark.slow
+@pytest.mark.tts
+def test_audioseal_splits_groups_at_batch_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure one forward never exceeds max_batch_items chunks or max_batch_samples samples."""
+    pytest.importorskip("audioseal")
+    watermarker = AudioSealWatermarker(max_batch_samples=3 * 1_920, max_batch_items=2)
+    sizes = _record_groups(watermarker, monkeypatch)
+    steps = _steps(5, [1_920, 3_840])
+    try:
+        results = [watermarker.watermark_batch(step) for step in steps]
+    finally:
+        watermarker.close()
+
+    # 1,920-sample chunks are limited by items (2 per forward), 3,840-sample chunks by samples (1 per forward).
+    assert sizes == [2, 2, 1, 1, 1, 1, 1, 1]
+    _assert_matches_unbatched(steps, results)
+
+
+@pytest.mark.local_model
+@pytest.mark.slow
+@pytest.mark.tts
+def test_audioseal_retries_out_of_memory_in_halves(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure a forward that runs out of memory is retried in halves without advancing state twice."""
+    pytest.importorskip("audioseal")
+    watermarker = AudioSealWatermarker()
+    sizes = _record_groups(watermarker, monkeypatch, fail_above=1)
+    steps = _steps(4, [1_920, 1_920])
+    try:
+        results = [watermarker.watermark_batch(step) for step in steps]
+    finally:
+        watermarker.close()
+
+    assert sizes == [4, 2, 1, 1, 2, 1, 1] * 2
+    _assert_matches_unbatched(steps, results)
+
+
+@pytest.mark.local_model
+@pytest.mark.slow
+@pytest.mark.tts
+def test_audioseal_streams_oversized_chunk_in_pieces() -> None:
+    """Ensure a chunk longer than max_batch_samples streams through as several forwards and stays watermarked.
+
+    AudioSeal's streaming output depends on where chunks are cut, so pieces are checked by detection rather
+    than against the whole chunk.
+    """
+    pytest.importorskip("audioseal")
+    watermarker = AudioSealWatermarker(max_batch_samples=9_600)
+    forwards: list[int] = []
+    watermarker._model.register_forward_pre_hook(lambda _module, args: forwards.append(args[0].shape[-1]))
+    source = torch.randn((1, 1, 5 * 9_600 + 640), generator=torch.Generator().manual_seed(0)) * 0.05
+    try:
+        watermarked = watermarker.watermark("request", AudioTensor(source, 24_000))
+        assert forwards == [9_600] * 5 + [640]
+        assert watermarked.samples.shape == source.shape
+        assert watermarker.is_watermarked(watermarked)
+    finally:
+        watermarker.close()
+
+
+@pytest.mark.local_model
+@pytest.mark.slow
+@pytest.mark.tts
+def test_audioseal_state_owns_its_storage() -> None:
+    """Ensure retained streaming state does not pin the forward's activation buffers between chunks."""
+    pytest.importorskip("audioseal")
+    watermarker = AudioSealWatermarker()
+    try:
+        watermarker.watermark("single", AudioTensor(torch.randn(1, 1, 9_600) * 0.05, 24_000))
+        watermarker.watermark_batch(_steps(3, [9_600])[0])
+        for request_id, state in watermarker._request_states.items():
+            for module_state in state.audio_state.streaming_state.values():
+                for value in vars(module_state).values():
+                    if isinstance(value, torch.Tensor):
+                        assert value.untyped_storage().nbytes() == value.numel() * value.element_size(), request_id
+    finally:
+        watermarker.close()
+
+
+@pytest.mark.local_model
+@pytest.mark.slow
+@pytest.mark.tts
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_audioseal_cuda_memory_stays_under_profiled_ceiling() -> None:
+    """Ensure mixed-shape steps on CUDA stay under the ceiling profiled at startup, which close releases."""
+    pytest.importorskip("audioseal")
+    watermarker = AudioSealWatermarker(device="cuda", max_batch_samples=65_536, max_batch_items=8)
+    device = watermarker._device
+    try:
+        assert watermarker._ceiling is not None
+        torch.accelerator.reset_peak_memory_stats(device)
+        for request_count, length in ((20, 1_920), (11, 9_600), (3, 48_000), (20, 320)):
+            for step in _steps(request_count, [length, length]):
+                assert all(not isinstance(result, Exception) for result in watermarker.watermark_batch(step))
+        assert torch.accelerator.max_memory_allocated(device) <= watermarker._ceiling
+        assert audio_seal._CUDA_CEILINGS[device.index] == [watermarker._ceiling]
+    finally:
+        watermarker.close()
+    assert audio_seal._CUDA_CEILINGS[device.index] == []
