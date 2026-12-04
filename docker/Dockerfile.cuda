@@ -28,7 +28,7 @@ RUN cd ${COMMON_WORKDIR}/vllm-omni && uv pip install --python "$(python3 -c 'imp
     -r requirements/cuda-runtime.txt --override requirements/cuda-telemetry-overrides.txt \
     "nvidia-nccl-cu13==2.30.7" \
     "vllm==${VLLM_VERSION}" \
-    "."
+    ".[watermarking]"
 
 # Rebuild LMCache against the selected Torch ABI instead of relying on a
 # precompiled connector wheel with the same Python package version. Retain
@@ -69,5 +69,38 @@ from vllm_omni.engine.duplex.vad import SILERO_VAD_FILENAME, SILERO_VAD_REPO_ID,
 path = hf_hub_download(SILERO_VAD_REPO_ID, SILERO_VAD_FILENAME, revision=SILERO_VAD_REVISION); \
 digest = hashlib.sha256(open(path, 'rb').read()).hexdigest(); \
 assert digest == SILERO_VAD_SHA256, f'{path}: sha256 {digest}'"
+
+# AudioSeal loads its card's checkpoint through torch.hub, which skips the download when the file is
+# already at $AUDIOSEAL_CACHE_DIR/audioseal/<sha1 of the URL path>[:24]. The checkpoint is a pickle,
+# so it is verified before anything loads it. The smoke run then watermarks a chunk and proves no
+# second file was fetched.
+ARG AUDIOSEAL_REVISION=3c19eba53390776cf2cc9ed5f6c9ac67ce72ecba
+ARG AUDIOSEAL_GENERATOR_SHA256=f5eb3076c1748940578993edd18ecd4fbdbc387fe7613a77f420af921d83eb74
+ENV AUDIOSEAL_CACHE_DIR=/opt/audioseal
+# AudioSeal otherwise torch.compiles its streaming encoder on the first watermarked chunk in each
+# process, which stalls every stream on the stage behind the stage pool's watermark lock.
+ENV NO_TORCH_COMPILE=1
+RUN python3 -c "import hashlib, os, shutil, tempfile; \
+from urllib.parse import urlparse; \
+from audioseal.loader import load_local_model_config; \
+from huggingface_hub import hf_hub_download; \
+from vllm_omni.watermarking.audio_seal import _GENERATOR_CARD; \
+url = load_local_model_config(_GENERATOR_CARD).checkpoint; \
+prefix = 'https://huggingface.co/facebook/audioseal/resolve/main/'; \
+assert url.startswith(prefix), url; \
+path = hf_hub_download('facebook/audioseal', url[len(prefix):], revision='${AUDIOSEAL_REVISION}', local_dir=tempfile.mkdtemp()); \
+digest = hashlib.sha256(open(path, 'rb').read()).hexdigest(); \
+assert digest == '${AUDIOSEAL_GENERATOR_SHA256}', f'{path}: sha256 {digest}'; \
+cache = os.path.join(os.environ['AUDIOSEAL_CACHE_DIR'], 'audioseal'); \
+os.makedirs(cache); \
+shutil.move(path, os.path.join(cache, hashlib.sha1(urlparse(url).path.encode()).hexdigest()[:24]))" \
+ && python3 -c "import torch; \
+from vllm_omni.watermarking import AudioSealWatermarker, AudioTensor; \
+audio = AudioTensor(0.1 * torch.randn(1, 1, 24000, generator=torch.Generator().manual_seed(0)), 24000); \
+watermarker = AudioSealWatermarker(); \
+out = watermarker.watermark('smoke', audio); \
+watermarker.discard_request_state('smoke'); \
+assert out.samples.shape == audio.samples.shape and torch.isfinite(out.samples).all()" \
+ && test "$(ls "${AUDIOSEAL_CACHE_DIR}/audioseal" | wc -l)" -eq 1
 
 ENTRYPOINT []
