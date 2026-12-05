@@ -522,6 +522,37 @@ def test_serve_validate_rejects_sleep_mode_with_multiple_api_servers(mocker: Moc
         cmd.validate(args)
 
 
+@pytest.mark.parametrize(("flag", "log_stats"), [("--log-stats", True), ("--disable-log-stats", False)])
+def test_build_multi_api_stage_runtime_keeps_log_stats_out_of_stage_overrides(
+    mocker: MockerFixture, flag: str, log_stats: bool
+) -> None:
+    from vllm_omni.entrypoints.cli import serve as serve_module
+
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="subcommand")
+    OmniServeCommand().subparser_init(subparsers)
+    args = parser.parse_args(["serve", "dummy-model", "--omni", flag, "--api-server-count", "2"])
+    stages = [
+        _FakeStageConfig(stage_id=i, engine_args=_FakeStageEngineArgs(async_chunk=False, enable_sleep_mode=False))
+        for i in range(3)
+    ]
+    mocker.patch("vllm_omni.entrypoints.omni_base.omni_snapshot_download", return_value="dummy-model")
+    mocker.patch(
+        "vllm_omni.config.config_factory.with_trust_remote_code_override",
+        side_effect=lambda kwargs, _trust: kwargs,
+    )
+    mocker.patch("vllm_omni.entrypoints.utils.parse_stage_overrides", return_value={})
+    resolve = mocker.patch(
+        "vllm_omni.config.resolver.resolve_omni_config",
+        return_value=OmniConfigResolution(config_path="dummy-config", stage_configs=tuple(stages)),
+    )
+
+    runtime = serve_module._build_multi_api_stage_runtime(args, 2)
+
+    assert "log_stats" not in resolve.call_args.kwargs["cli_overrides"]
+    assert runtime._log_stats is log_stats
+
+
 @pytest.mark.parametrize("typed", [False, True])
 @pytest.mark.parametrize("downstream_async_chunk", [False, True])
 def test_build_multi_api_stage_runtime_matches_current_constructor(

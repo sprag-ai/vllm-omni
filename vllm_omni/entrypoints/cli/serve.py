@@ -1333,6 +1333,9 @@ def _build_multi_api_stage_runtime(args: TrackingNamespace, num_api_servers: int
 
     kwargs = args.get_explicit_kwargs_dict()
     model = kwargs.pop("model", None) or args.model
+    # As in AsyncOmni, --log-stats reaches the stages through StageRuntime, not as a stage override; left in, it
+    # targets every stage and stage-flag scoping rejects it.
+    kwargs.pop("log_stats", None)
 
     trust_remote_code = kwargs.get("trust_remote_code")
     if trust_remote_code is False:
