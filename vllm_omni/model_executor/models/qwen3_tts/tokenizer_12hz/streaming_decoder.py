@@ -45,6 +45,7 @@ from vllm.triton_utils import tl, triton
 from vllm_omni.platforms import current_omni_platform
 
 _KERNEL = 7
+_MAX_GRID_Y = 65535
 _CUDA_SIN = current_omni_platform.is_cuda()
 
 
@@ -767,10 +768,14 @@ class StreamingCodecDecoder(nn.Module):
         out = torch.empty_like(x)
         bu, bc = 32, min(128, triton.next_power_of_2(c))
         one = torch.zeros(1, device=x.device, dtype=torch.int32)
-        _im2col_kernel[(1, triton.cdiv(n, bu), triton.cdiv(c, bc))](
-            x, bias, snake[0], snake[1], self._dummy, one, one, self.parity, out,
-            n, self.num_slots, C=c, K=1, D=1, H=0, HAS_BIAS=True, HAS_SNAKE=True, BU=bu, BC=bc,
-        )  # fmt: skip
+        # Rows ride grid axis 1, which CUDA caps at 65535 blocks; a large batch exceeds it.
+        step = _MAX_GRID_Y * bu
+        for start in range(0, n, step):
+            m = min(step, n - start)
+            _im2col_kernel[(1, triton.cdiv(m, bu), triton.cdiv(c, bc))](
+                x[start:], bias, snake[0], snake[1], self._dummy, one, one, self.parity, out[start:],
+                m, self.num_slots, C=c, K=1, D=1, H=0, HAS_BIAS=True, HAS_SNAKE=True, BU=bu, BC=bc,
+            )  # fmt: skip
         return out
 
     # ------------------------------------------------------------------ forward
