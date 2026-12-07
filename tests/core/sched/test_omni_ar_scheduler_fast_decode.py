@@ -24,7 +24,7 @@ EOS = 99
 AUDIO = torch.arange(6, dtype=torch.float32)
 
 
-def _run(spec_decode_tokens: dict) -> tuple[list, dict[str, _Request], SimpleNamespace]:
+def _run(spec_decode_tokens: dict, **model_config) -> tuple[list, dict[str, _Request], SimpleNamespace]:
     requests = [_Request(f"r{i}") for i in range(4)]
     for request in requests:
         request.sampling_params = SimpleNamespace(num_logprobs=None)
@@ -34,6 +34,7 @@ def _run(spec_decode_tokens: dict) -> tuple[list, dict[str, _Request], SimpleNam
     requests[3].num_stale_output_tokens = 1
     requests[3].drop_stale_output = True
     scheduler = _make_scheduler_stub(requests)
+    vars(scheduler.vllm_config.model_config).update(model_config)
     calls: list[str] = []
 
     def update_request(request, token_ids):
@@ -109,3 +110,16 @@ def test_fast_decode_matches_the_general_path():
     assert by_id["r1"].finish_reason is FinishReason.STOP
     assert by_id["r0"].multimodal_output["model_outputs"] is AUDIO
     assert "r3" not in by_id
+
+
+@pytest.mark.parametrize("spec_decode_tokens", [{}, {"elsewhere": [1]}])
+def test_intermediate_async_chunk_stage_emits_every_step(spec_decode_tokens):
+    """A streaming stage that feeds another stage still reports each decode step, so its
+    time-to-first-token and inter-token latency are measured per token."""
+    outputs, _, _ = _run(spec_decode_tokens, use_v2_model_runner=True, async_chunk=True, final_output=False)
+
+    by_id = {o.request_id: o for o in outputs}
+    assert sorted(by_id) == ["r0", "r1", "r2"]
+    assert [list(by_id[r].new_token_ids) for r in ("r0", "r1", "r2")] == [[5], [EOS], [6]]
+    assert by_id["r1"].finish_reason is FinishReason.STOP
+    assert by_id["r0"].finish_reason is None and by_id["r2"].finish_reason is None
