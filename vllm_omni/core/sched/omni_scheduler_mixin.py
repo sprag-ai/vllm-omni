@@ -1564,10 +1564,21 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         return finished
 
     def make_stats(self, *args, **kwargs) -> SchedulerStats | None:
+        """Build scheduler stats at most once per interval, and always on the step that leaves the scheduler idle.
+
+        The engine stops stepping while idle, so the idle step's snapshot is the last one published until the next
+        request arrives.
+        """
         now = time.monotonic()
-        if now - getattr(self, "_last_stats_time", 0.0) < _STATS_INTERVAL_S:
+        idle = self.get_request_counts() == (0, 0)
+        if not idle:
+            self._idle_stats_published = False
+        elif getattr(self, "_idle_stats_published", False):
+            return None
+        if not idle and now - getattr(self, "_last_stats_time", 0.0) < _STATS_INTERVAL_S:
             return None
         self._last_stats_time = now
+        self._idle_stats_published = idle
         return super().make_stats(*args, **kwargs)
 
     def _realign_request_status_to_queues(
