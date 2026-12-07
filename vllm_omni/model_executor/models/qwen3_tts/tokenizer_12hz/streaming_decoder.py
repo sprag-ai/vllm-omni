@@ -45,6 +45,7 @@ from vllm.triton_utils import tl, triton
 from vllm_omni.platforms import current_omni_platform
 
 _KERNEL = 7
+_MAX_GRID_Y = 65535
 _CUDA_SIN = current_omni_platform.is_cuda()
 
 
@@ -767,10 +768,27 @@ class StreamingCodecDecoder(nn.Module):
         out = torch.empty_like(x)
         bu, bc = 32, min(128, triton.next_power_of_2(c))
         one = torch.zeros(1, device=x.device, dtype=torch.int32)
-        _im2col_kernel[(1, triton.cdiv(n, bu), triton.cdiv(c, bc))](
-            x, bias, snake[0], snake[1], self._dummy, one, one, self.parity, out,
-            n, self.num_slots, C=c, K=1, D=1, H=0, HAS_BIAS=True, HAS_SNAKE=True, BU=bu, BC=bc,
-        )  # fmt: skip
+        # The kernel puts row blocks on grid axis 1 (y), which CUDA caps at 65,535
+        # blocks. With BU=32 rows per block, one launch covers at most
+        # 65,535 * 32 = 2,097,120 rows. Rows here are output samples
+        # (requests x frames x 1,920 samples per frame), so a decode group past
+        # ~1,092 frames in total exceeds the cap. CUDA then rejects the launch with
+        # "Triton Error [CUDA]: invalid argument", which kills the Code2Wav engine.
+        # This happens with decode_streaming under heavy load: on an H100 at c128,
+        # 49 requests each delivered a 25-frame chunk in the same step (1,225
+        # frames), and nothing bounds the group size (max_batch_size defaults to
+        # num_slots).
+        #
+        # Snake is elementwise, so launching the same kernel over consecutive
+        # slices of at most 2,097,120 rows gives the same output as one launch.
+        # Batches under the cap still take a single launch.
+        step = _MAX_GRID_Y * bu
+        for start in range(0, n, step):
+            m = min(step, n - start)
+            _im2col_kernel[(1, triton.cdiv(m, bu), triton.cdiv(c, bc))](
+                x[start:], bias, snake[0], snake[1], self._dummy, one, one, self.parity, out[start:],
+                m, self.num_slots, C=c, K=1, D=1, H=0, HAS_BIAS=True, HAS_SNAKE=True, BU=bu, BC=bc,
+            )  # fmt: skip
         return out
 
     # ------------------------------------------------------------------ forward
