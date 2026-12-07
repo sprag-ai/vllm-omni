@@ -151,7 +151,6 @@ def _make_scheduler(
     sched.policy = SchedulingPolicy.FCFS
     sched.waiting = create_request_queue(sched.policy)
     sched.kv_holding_waiting = create_request_queue(sched.policy)
-    sched.async_kv_waiting = create_request_queue(sched.policy)
     sched.deferred_waiting = set()
     sched.skipped_waiting = create_request_queue(sched.policy)
     sched.running = []
