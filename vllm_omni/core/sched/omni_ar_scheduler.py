@@ -97,21 +97,6 @@ def _enqueue_last_sentence_chunk(
     )
 
 
-def _should_emit_engine_output(
-    model_config: Any,
-    *,
-    stopped: bool,
-    has_control: bool,
-) -> bool:
-    if stopped or has_control:
-        return True
-    return not (
-        bool(getattr(model_config, "use_v2_model_runner", False))
-        and bool(getattr(model_config, "async_chunk", False))
-        and not bool(getattr(model_config, "final_output", False))
-    )
-
-
 def _num_generation_tokens(request: Request) -> int:
     output_token_ids: Any = getattr(request, "output_token_ids", None)
     if output_token_ids is None:
@@ -1298,7 +1283,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         stopped_running_reqs: set[Request] = set()
         stopped_preempted_reqs: set[Request] = set()
         # The per-request emit policy only varies with stop/control state: look the config up once.
-        emit_every_step: bool | None = None
         spec_decode_tokens = getattr(scheduler_output, "scheduled_spec_decode_tokens", None)
         # Plain decode rows (one sampled token, nothing but the token and the
         # step's audio to publish) take a short path below when this step
@@ -1425,23 +1409,18 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     prefill_stats = request.take_prefill_stats()
                     if prefill_stats is not None:
                         prefill_stats.finalize(self.kv_cache_manager.estimate_cached_tokens(request))
-                    if emit_every_step is None:
-                        emit_every_step = _should_emit_engine_output(
-                            self.vllm_config.model_config, stopped=False, has_control=False
-                        )
-                    if emit_every_step:
-                        OmniSchedulerMixin._append_request_output(
-                            self,
-                            outputs,
-                            request,
-                            new_token_ids=new_token_ids,
-                            multimodal_output=mm_outputs[req_index] if mm_outputs else None,
-                            stop_reason=request.stop_reason,
-                            prefill_stats=prefill_stats,
-                            num_nans_in_logits=request.num_nans_in_logits,
-                            new_prompt_len_snapshot=new_prompt_len_snapshot.get(req_id),
-                            num_generation_tokens=_num_generation_tokens(request),
-                        )
+                    OmniSchedulerMixin._append_request_output(
+                        self,
+                        outputs,
+                        request,
+                        new_token_ids=new_token_ids,
+                        multimodal_output=mm_outputs[req_index] if mm_outputs else None,
+                        stop_reason=request.stop_reason,
+                        prefill_stats=prefill_stats,
+                        num_nans_in_logits=request.num_nans_in_logits,
+                        new_prompt_len_snapshot=new_prompt_len_snapshot.get(req_id),
+                        num_generation_tokens=_num_generation_tokens(request),
+                    )
                     continue
                 # Stopped this step: the general path below finishes the request.
                 pre_updated = new_token_ids, stopped
@@ -1772,11 +1751,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # instead of sending one output per decode step.
                 self._held_token_ids.setdefault(req_id, []).extend(new_token_ids)
                 has_stage_output = False
-            if has_stage_output and emit_every_step is None and not stopped and kv_transfer_params is None:
-                emit_every_step = _should_emit_engine_output(
-                    self.vllm_config.model_config, stopped=False, has_control=False
-                )
-            if has_stage_output and (stopped or kv_transfer_params is not None or emit_every_step):
+            if has_stage_output:
                 OmniSchedulerMixin._append_request_output(
                     self,
                     outputs,
