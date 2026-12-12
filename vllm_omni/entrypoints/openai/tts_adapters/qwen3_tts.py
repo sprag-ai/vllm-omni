@@ -485,10 +485,13 @@ class Qwen3TTSAdapter(ARTTSAdapter):
 
         if request.non_streaming_mode is not None:
             params["non_streaming_mode"] = [request.non_streaming_mode]
-        # Preserve the legacy VoiceDesign fallback when the request omits an
-        # explicit override. CustomVoice and Base rely on model defaults
-        # (True and False respectively).
-        elif params["task_type"][0] == "VoiceDesign":
+        # Every request through this adapter carries its complete text (the
+        # WebSocket handler sends each segment as its own request), so Base
+        # puts the whole text in the prefill too. The model's Base default,
+        # False, feeds text one token per decode step, which is meant for text
+        # that is still arriving and garbles the first words of cloned speech.
+        # CustomVoice relies on the model default, which is already True.
+        elif params["task_type"][0] in ("VoiceDesign", "Base"):
             params["non_streaming_mode"] = [True]
 
         # Do not set ``full_utterance_decode`` here. That flag is an explicit
