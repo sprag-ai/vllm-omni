@@ -3132,6 +3132,7 @@ class TestTTSMethods:
         assert params["x_vector_only_mode"] == [False]
         assert params["ref_text"] == ["reference transcript"]
         assert params["ref_code_length"] == [3]
+        assert params["non_streaming_mode"] == [True]
         assert "ref_audio" not in params
 
     def test_uploaded_qwen3_voice_wins_over_same_named_precomputed_voice(self, speech_server, tmp_path):
@@ -3387,8 +3388,8 @@ class TestTTSMethods:
         assert params["non_streaming_mode"] == [True]
         assert "full_utterance_decode" not in params
 
-    def test_build_tts_params_base_omits_non_streaming_mode_by_default(self, speech_server):
-        """Base task should keep using the model default when no override is sent."""
+    def test_build_tts_params_base_defaults_non_streaming_mode_true(self, speech_server):
+        """Base puts the complete text in the prefill when no override is sent."""
         req = OpenAICreateSpeechRequest(
             input="Hello",
             task_type="Base",
@@ -3399,8 +3400,31 @@ class TestTTSMethods:
         params = speech_server._build_tts_params(req)
 
         assert params["task_type"] == ["Base"]
-        assert "non_streaming_mode" not in params
+        assert params["non_streaming_mode"] == [True]
         assert "full_utterance_decode" not in params
+
+    def test_build_tts_params_base_explicit_non_streaming_mode_false_kept(self, speech_server):
+        """An explicit false still selects the streaming-text prompt for Base."""
+        req = OpenAICreateSpeechRequest(
+            input="Hello",
+            task_type="Base",
+            ref_audio="data:audio/wav;base64,abc",
+            ref_text="reference",
+            non_streaming_mode=False,
+        )
+
+        params = speech_server._build_tts_params(req)
+
+        assert params["non_streaming_mode"] == [False]
+
+    def test_build_tts_params_customvoice_omits_non_streaming_mode_by_default(self, speech_server):
+        """CustomVoice keeps relying on the model default (True)."""
+        req = OpenAICreateSpeechRequest(input="Hello", voice="Ryan")
+
+        params = speech_server._build_tts_params(req)
+
+        assert params["task_type"] == ["CustomVoice"]
+        assert "non_streaming_mode" not in params
 
     def test_build_tts_params_explicit_non_streaming_mode_overrides_voicedesign_default(self, speech_server):
         """Explicit false should not be replaced by the VoiceDesign fallback."""
