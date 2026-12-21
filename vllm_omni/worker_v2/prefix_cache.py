@@ -128,10 +128,15 @@ class MRv2PrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
         finally:
             super().shutdown()
 
+    def _prefix_cache_emits_payloads(self) -> bool:
+        """Return whether this stage's engine outputs carry payloads for a later stage."""
+        return getattr(self.vllm_config.model_config, "engine_output_type", "text") != "text"
+
     def _snapshot_prefix_cache_model_policy(self, model: Any) -> None:
         """MTP stages complete frames after sampling and model-owned output
-        snapshots are not mergeable, so only opted-in models cache outputs."""
-        if getattr(model, "supports_mrv2_prefix_cache_outputs", False):
+        snapshots are not mergeable, so only opted-in models cache outputs.
+        A stage whose engine output is text keeps native KV alone."""
+        if self._prefix_cache_emits_payloads() and getattr(model, "supports_mrv2_prefix_cache_outputs", False):
             super()._snapshot_prefix_cache_model_policy(model)
         else:
             self._omni_cache_policy = ModelCachePolicy(needs_full_hidden_states=False, native_kv_cache_only=True)
@@ -252,8 +257,7 @@ class MRv2PrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
         if step_id is None:
             return None
         rewrite_ids = cache.step_rewrite_req_ids(step_id)
-        emits_payloads = getattr(self.vllm_config.model_config, "engine_output_type", "text") != "text"
-        if not rewrite_ids or not emits_payloads or self._model_mm_outputs_written_in_sample():
+        if not rewrite_ids or not self._prefix_cache_emits_payloads() or self._model_mm_outputs_written_in_sample():
             cache.discard_step(step_id)
             return None
         batch_req_ids = input_batch.req_ids[: input_batch.num_reqs]

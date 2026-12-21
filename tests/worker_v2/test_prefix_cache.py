@@ -47,12 +47,22 @@ class _FakePrefixCache:
         self.consumed.append(("discard", step_id))
 
 
-@pytest.mark.parametrize("opted_in", [False, True])
-def test_policy_is_native_kv_only_unless_model_opts_in(opted_in):
+@pytest.mark.parametrize(
+    ("opted_in", "output_type", "caches_outputs"),
+    [
+        (False, "latent", False),
+        (True, "latent", True),
+        (True, None, True),
+        (True, "text", False),
+        (False, "text", False),
+    ],
+)
+def test_policy_caches_outputs_only_for_opted_in_payload_stages(opted_in, output_type, caches_outputs):
     runner = object.__new__(OmniGPUModelRunner)
+    runner.vllm_config = SimpleNamespace(model_config=SimpleNamespace(engine_output_type=output_type))
     runner._snapshot_prefix_cache_model_policy(SimpleNamespace(supports_mrv2_prefix_cache_outputs=opted_in))
-    assert runner._omni_cache_policy.native_kv_cache_only is (not opted_in)
-    assert runner._omni_cache_policy.needs_full_hidden_states is opted_in
+    assert runner._omni_cache_policy.native_kv_cache_only is (not caches_outputs)
+    assert runner._omni_cache_policy.needs_full_hidden_states is caches_outputs
 
 
 def test_tracking_adapter_and_ledger_view():
