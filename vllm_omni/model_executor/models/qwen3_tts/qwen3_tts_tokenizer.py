@@ -23,7 +23,7 @@ import soundfile as sf
 import torch
 from torch.nn.utils.rnn import pad_sequence
 from transformers import AutoConfig, AutoFeatureExtractor, AutoModel
-from vllm.multimodal.audio import AudioResampler
+from vllm.multimodal.audio import resample_audio_pyav
 from vllm.multimodal.media.audio import load_audio as _load_audio_file
 
 from .tokenizer_12hz.configuration_qwen3_tts_tokenizer_v2 import Qwen3TTSTokenizerV2Config
@@ -153,11 +153,7 @@ class Qwen3TTSTokenizer:
         if audio.ndim > 1:
             audio = np.mean(audio, axis=-1)
 
-        if sr != target_sr:
-            resampler = AudioResampler(target_sr=target_sr)
-            audio = resampler.resample(audio, orig_sr=sr)
-
-        return audio.astype(np.float32)
+        return resample_audio_pyav(audio, orig_sr=sr, target_sr=target_sr).astype(np.float32, copy=False)
 
     def _normalize_audio_inputs(
         self,
@@ -202,10 +198,8 @@ class Qwen3TTSTokenizer:
                 raise TypeError("Mixed input types are not supported. Use all paths/base64 or all numpy arrays.")
             if a.ndim > 1:
                 a = np.mean(a, axis=-1)
-            if int(sr) != target_sr:
-                resampler = AudioResampler(target_sr=target_sr)
-                a = resampler.resample(a.astype(np.float32), orig_sr=int(sr))
-            out.append(a.astype(np.float32))
+            a = resample_audio_pyav(a, orig_sr=sr, target_sr=target_sr)
+            out.append(a.astype(np.float32, copy=False))
         return out
 
     def encode(

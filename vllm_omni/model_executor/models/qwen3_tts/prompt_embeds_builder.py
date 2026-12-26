@@ -39,7 +39,7 @@ import torch
 import torch.nn as nn
 from transformers import AutoTokenizer
 from vllm.logger import init_logger
-from vllm.multimodal.audio import AudioResampler
+from vllm.multimodal.audio import resample_audio_pyav
 
 from vllm_omni.config.stage_config import on_streaming_updates
 from vllm_omni.core.sched.utils import streaming_update_replaces_prompt
@@ -476,10 +476,6 @@ class Qwen3TTSPromptEmbedsBuilder:
         self._ref_audio_artifact_cache: OrderedDict[str, dict[str, torch.Tensor | bool]] = OrderedDict()
         self._long_tensor_cache: dict[tuple[str, tuple[int, ...]], torch.Tensor] = {}
 
-        # Bounded LRU; caller-supplied orig_sr can otherwise grow this without limit.
-        self._resampler_cache: OrderedDict[tuple[int, int], AudioResampler] = OrderedDict()
-        self._resampler_cache_max = 16
-
     # -------------------- device / buffer helpers --------------------
 
     def _device(self) -> torch.device:
@@ -676,17 +672,6 @@ class Qwen3TTSPromptEmbedsBuilder:
         if table is None or table.device != ids.device:
             return self._text_projection(self._text_embedding(ids))
         return torch.nn.functional.embedding(ids, table)
-
-    def _get_resampler(self, orig_sr: int, target_sr: int) -> AudioResampler:
-        key = (int(orig_sr), int(target_sr))
-        cache = self._resampler_cache
-        if key in cache:
-            cache.move_to_end(key)
-            return cache[key]
-        cache[key] = AudioResampler(target_sr=int(target_sr))
-        if len(cache) > self._resampler_cache_max:
-            cache.popitem(last=False)
-        return cache[key]
 
     # -------------------- text tokenizer (lazy) --------------------
 
@@ -952,12 +937,8 @@ class Qwen3TTSPromptEmbedsBuilder:
                 self._speaker_encoder.to(device=dev, dtype=dtype)
         except StopIteration:
             pass
-        # Resample to 24kHz for speaker encoder.
         target_sr = int(getattr(self._config.speaker_encoder_config, "sample_rate", 24000))
-        if sr != target_sr:
-            resampler = self._get_resampler(int(sr), target_sr)
-            wav = resampler.resample(wav.astype(np.float32), orig_sr=int(sr))
-            sr = target_sr
+        wav = resample_audio_pyav(wav, orig_sr=sr, target_sr=target_sr)
 
         # Follow official implementation: mel_spectrogram expects 24kHz. Move
         # the waveform first so STFT/mel computation stays on the model device

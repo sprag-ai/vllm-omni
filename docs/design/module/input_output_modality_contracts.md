@@ -99,6 +99,13 @@ before downmixing and resampling. Encoded-size limits still apply and
 recognized-format corruption errors propagate. Tests in
 `tests/inputs/test_audio_decode.py` cover these compatibility boundaries.
 
+Qwen3-TTS uses PyAV to resample reference waveforms to the speaker encoder
+and speech tokenizer input rates. Matching rates preserve the original
+samples. The resampler operates on each clip independently, including in
+batched reference encoding. Tests in
+`tests/model_executor/models/qwen3_tts/test_qwen3_tts_talker_preprocess.py`
+cover sample equality and coprime rates.
+
 ## Temporary video decoding compatibility
 
 With vLLM 0.33.0, 0.34.0rc3 and 0.34.0, Omni reuses one OpenCV capture for
