@@ -178,3 +178,21 @@ def test_unknown_flac_length_enforces_decoded_limits(limits):
     _, unknown = flac_pair(48000, 2)
     with pytest.raises(ValueError, match="duration|memory"):
         audio_io.load_audio(BytesIO(unknown), sr=16000, **limits)
+
+
+def test_unknown_flac_length_uses_torchcodec_only_for_auto(monkeypatch):
+    known, unknown = flac_pair(16000, 1)
+    expected = audio_io.AudioMediaIO().load_bytes(known)
+    actual = audio_io.AudioMediaIO().load_bytes(unknown)
+    assert actual[1] == expected[1]
+    np.testing.assert_array_equal(actual[0], expected[0])
+
+    def unavailable(*args, **kwargs):
+        raise ImportError("missing torchcodec")
+
+    monkeypatch.setattr(audio_io, "load_audio_torchcodec", unavailable)
+    with pytest.raises(ValueError, match="TorchCodec"):
+        audio_io.AudioMediaIO().load_bytes(unknown)
+    with pytest.raises(ValueError, match="duration|allocate"):
+        audio_io.load_audio(BytesIO(unknown), backend="soundfile", max_duration_s=5)
+    np.testing.assert_array_equal(audio_io.AudioMediaIO().load_bytes(known)[0], expected[0])

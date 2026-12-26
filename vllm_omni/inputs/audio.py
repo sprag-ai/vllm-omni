@@ -30,43 +30,6 @@ def _flac_length_unknown(path: BytesIO | Path | str) -> bool:
     )
 
 
-def _decode_streaming_flac(
-    path: BytesIO | Path | str,
-    sr: float | None,
-    mono: bool,
-    max_duration_s: float | None,
-    max_decode_bytes: int | None,
-) -> tuple[npt.NDArray[np.float32], float]:
-    class SequentialFlac(audio_io.soundfile.SoundFile):
-        def seekable(self) -> bool:
-            # SoundFile otherwise seeks after each read, which fails at an unspecified end of stream.
-            return False
-
-    chunks = []
-    frames = 0
-    with SequentialFlac(path) as stream:
-        rate = stream.samplerate
-        frame_bytes = stream.channels * np.dtype(np.float32).itemsize
-        while True:
-            block = stream.read(16384, dtype="float32")
-            if not len(block):
-                break
-            frames += len(block)
-            if max_duration_s is not None and frames > int(max_duration_s * rate):
-                raise ValueError(
-                    f"Audio exceeds maximum allowed duration of {max_duration_s}s (decoded {frames} frames)."
-                )
-            if max_decode_bytes is not None and frames * frame_bytes > max_decode_bytes:
-                raise ValueError("Audio decode exceeded the PCM memory limit.")
-            chunks.append(block.mean(axis=1) if mono and block.ndim == 2 else block)
-    if not chunks:
-        raise ValueError("No audio found in the input.")
-    samples = np.concatenate(chunks).T
-    if sr is not None and sr != rate:
-        return audio_io.resample_audio_pyav(samples, orig_sr=rate, target_sr=sr), int(sr)
-    return samples, rate
-
-
 def load_audio_soundfile_first(
     path: BytesIO | Path | str,
     *,
@@ -87,9 +50,18 @@ def load_audio_soundfile_first(
     if backend in (None, "auto"):
         if isinstance(path, BytesIO):
             path.seek(0)
+        if _flac_length_unknown(path):
+            # libsndfile reports an unknown frame count as 2**63 - 1. Apply both limits at the native rate.
+            try:
+                samples, rate = audio_io.load_audio_torchcodec(
+                    path, sr=None, mono=mono, max_duration_s=max_duration_s, max_decode_bytes=max_decode_bytes
+                )
+            except ImportError as exc:
+                raise ValueError("FLAC with an unknown sample count requires TorchCodec and FFmpeg.") from exc
+            if sr is not None and sr != rate:
+                return audio_io.resample_audio_pyav(samples, orig_sr=rate, target_sr=sr), int(sr)
+            return samples, rate
         try:
-            if _flac_length_unknown(path):
-                return _decode_streaming_flac(path, sr, mono, max_duration_s, max_decode_bytes)
             return audio_io.load_audio_soundfile(
                 path,
                 sr=sr,
