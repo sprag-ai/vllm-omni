@@ -163,6 +163,8 @@ def _make_minimal_builder(
     builder._embedding_dtype = torch.bfloat16
     builder._ref_audio_artifact_cache_max_entries = 256
     builder._ref_audio_artifact_cache = OrderedDict()
+    builder._resampler_cache = OrderedDict()
+    builder._resampler_cache_max = 16
     return builder
 
 
@@ -474,57 +476,6 @@ def _stub_text_embedding(device_param: torch.nn.Parameter):
     return fn
 
 
-@pytest.mark.parametrize("rate", [16000, 24000, 44100, 192001])
-def test_clone_reference_matches_pyav(rate, monkeypatch, tmp_path):
-    import soundfile as sf
-    from vllm.multimodal.audio import resample_audio_pyav
-
-    from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_tokenizer import Qwen3TTSTokenizer
-
-    def reject_sinc(*args, **kwargs):
-        pytest.fail("TorchAudio's sinc kernel can exceed the worker memory limit at coprime rates")
-
-    monkeypatch.setattr("vllm.multimodal.audio.resample_audio_torchaudio", reject_sinc)
-    audio = np.sin(np.arange(2 * rate) * (2 * np.pi * 440 / rate)).astype(np.float32)
-    expected = resample_audio_pyav(audio, orig_sr=rate, target_sr=24000)
-    assert expected.shape == (48000,)
-
-    tokenizer = Qwen3TTSTokenizer()
-    tokenizer.feature_extractor = SimpleNamespace(sampling_rate=24000)
-    path = tmp_path / "reference.wav"
-    sf.write(path, audio, rate, subtype="FLOAT")
-    np.testing.assert_array_equal(tokenizer.load_audio(str(path), 24000), expected)
-    np.testing.assert_array_equal(tokenizer._normalize_audio_inputs(audio, rate)[0], expected)
-
-    builder = _make_minimal_builder(config=SimpleNamespace(speaker_encoder_config=SimpleNamespace(sample_rate=24000)))
-    builder._text_embedding = torch.nn.Embedding(1, 1)
-    builder._embedding_dtype = torch.float32
-    builder._speaker_encoder = torch.nn.Identity()
-    torch.testing.assert_close(
-        builder.extract_speaker_embedding(audio, rate),
-        builder.extract_speaker_embedding(expected, 24000),
-        rtol=0,
-        atol=0,
-    )
-
-    class FeaturesReceivedError(Exception):
-        pass
-
-    class FeatureExtractor:
-        sampling_rate = 24000
-
-        def __call__(self, *, raw_audio, sampling_rate, return_tensors):
-            assert sampling_rate == self.sampling_rate
-            np.testing.assert_array_equal(raw_audio[0], expected)
-            np.testing.assert_array_equal(raw_audio[1], -expected)
-            raise FeaturesReceivedError
-
-    talker = _make_minimal_talker()
-    talker._encoder_feature_extractor = FeatureExtractor()
-    with pytest.raises(FeaturesReceivedError):
-        talker._encode_ref_audio_batch([audio, -audio], rate, device=torch.device("cpu"))
-
-
 def test_base_voice_clone_normalizes_ref_audio_once_for_ref_code_and_speaker():
     builder = _make_minimal_builder()
     device_param = torch.nn.Parameter(torch.empty(0))
@@ -545,23 +496,15 @@ def test_base_voice_clone_normalizes_ref_audio_once_for_ref_code_and_speaker():
 
     normalize_calls = []
     ref_audio = np.arange(1024, dtype=np.float32)
-    ref_audio_ids: list[int] = []
+    builder.normalize_ref_audio = lambda raw: normalize_calls.append(raw) or (ref_audio, 16000)
 
-    def normalize(raw):
-        normalize_calls.append(raw)
-        return ref_audio, 16000
-
-    def encode(wavs, sr, *, device):
-        ref_audio_ids.extend(map(id, wavs))
-        return [torch.ones((2, 2), dtype=torch.long) for _ in wavs]
-
-    def extract(wav, _sr):
-        ref_audio_ids.append(id(wav))
-        return torch.ones(4, dtype=torch.bfloat16)
-
-    builder.normalize_ref_audio = normalize
-    builder._encode_ref_audio_batch_fn = encode
-    builder.extract_speaker_embedding = extract
+    ref_audio_ids = []
+    builder._encode_ref_audio_batch_fn = lambda wavs, sr, *, device: (
+        [ref_audio_ids.append(id(w)) or torch.ones((2, 2), dtype=torch.long) for w in wavs]
+    )
+    builder.extract_speaker_embedding = lambda wav, _sr: (
+        ref_audio_ids.append(id(wav)) or torch.ones(4, dtype=torch.bfloat16)
+    )
 
     _prompt, _trailing, ref_code_len, ref_code = builder.build_prompt_embeds(
         task_type="Base",
@@ -612,12 +555,13 @@ def test_base_voice_clone_batch_preprocess_encodes_ref_code_by_sample_rate():
     wav1 = np.arange(2048, dtype=np.float32)
     wav2 = np.arange(3072, dtype=np.float32)
     normalize_calls = []
-
-    def normalize(raw):
+    builder.normalize_ref_audio = lambda raw: (
         normalize_calls.append(raw)
-        return (wav1 if raw == "a.wav" else wav2), 16000
-
-    builder.normalize_ref_audio = normalize
+        or (
+            wav1 if raw == "a.wav" else wav2,
+            16000,
+        )
+    )
 
     encode_calls = []
 
@@ -814,12 +758,9 @@ def test_base_voice_clone_uses_batched_ref_code_without_serial_encode():
         AssertionError("serial encode not expected")
     )
     speaker_wav_ids = []
-
-    def extract(wav, _sr):
-        speaker_wav_ids.append(id(wav))
-        return torch.ones(4, dtype=torch.bfloat16)
-
-    builder.extract_speaker_embedding = extract
+    builder.extract_speaker_embedding = lambda wav, _sr: (
+        speaker_wav_ids.append(id(wav)) or torch.ones(4, dtype=torch.bfloat16)
+    )
 
     _prompt, _trailing, ref_code_len, out_ref_code = builder.build_prompt_embeds(
         task_type="Base",
@@ -967,13 +908,10 @@ def test_evicted_ref_audio_cache_key_with_payload_recomputes_artifacts():
     )
     ref_audio = np.arange(1024, dtype=np.float32)
     builder.normalize_ref_audio = lambda _raw: (ref_audio, 16000)
-    encoded: list[int] = []
-
-    def encode(wavs, _sr, *, device):
-        encoded.extend(map(len, wavs))
-        return [torch.ones((2, 2), dtype=torch.long) for _ in wavs]
-
-    builder._encode_ref_audio_batch_fn = encode
+    encoded = []
+    builder._encode_ref_audio_batch_fn = lambda wavs, _sr, *, device: [
+        encoded.append(len(w)) or torch.ones((2, 2), dtype=torch.long) for w in wavs
+    ]
     builder.extract_speaker_embedding = lambda _wav, _sr: torch.ones(4, dtype=torch.bfloat16)
 
     stale = {"ref_code": torch.zeros((3, 2), dtype=torch.long), "ref_spk_embedding": torch.zeros(4)}

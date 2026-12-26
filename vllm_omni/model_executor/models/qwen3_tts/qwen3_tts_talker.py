@@ -21,7 +21,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.models.qwen3 import Qwen3Model
 from vllm.model_executor.models.utils import AutoWeightsLoader, PPMissingLayer, WeightsMapper, maybe_prefix
-from vllm.multimodal.audio import resample_audio_pyav
+from vllm.multimodal.audio import AudioResampler
 from vllm.sequence import IntermediateTensors
 
 from vllm_omni.data_entry_keys import OmniPayload
@@ -434,6 +434,13 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
 
         self._stacked_codec_embed: torch.Tensor | None = None
 
+        # Stand-alone wrapper around the embedding layers, encoders and
+        # tokenizers required to assemble a talker prefill prompt. Owns the
+        # text + speech tokenizers (loaded lazily on first use) and the
+        # per-ref-audio / resampler caches, so they don't leak onto the
+        # talker class. Other talker variants can construct their own builder
+        # with the same set of dependencies and reuse ``build_prompt_embeds``
+        # verbatim.
         self._prompt_builder = Qwen3TTSPromptEmbedsBuilder(
             config=self.config,
             talker_config=self.talker_config,
@@ -1356,7 +1363,8 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         fe = self._encoder_feature_extractor
         target_sr = int(fe.sampling_rate)
         if int(sr) != target_sr:
-            wavs = [resample_audio_pyav(w, orig_sr=sr, target_sr=target_sr) for w in wavs]
+            resampler = AudioResampler(target_sr=target_sr, method="pyav")
+            wavs = [resampler.resample(w.astype(np.float32), orig_sr=int(sr)) for w in wavs]
 
         inputs = fe(
             raw_audio=wavs,
