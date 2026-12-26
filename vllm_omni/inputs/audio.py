@@ -13,6 +13,23 @@ from vllm.multimodal.media import audio as audio_io
 _UPSTREAM_LOAD_AUDIO = audio_io.load_audio
 
 
+def _flac_length_unknown(path: BytesIO | Path | str) -> bool:
+    if isinstance(path, BytesIO):
+        header = path.read(26)
+        path.seek(0)
+    else:
+        with open(path, "rb") as stream:
+            header = stream.read(26)
+    # STREAMINFO starts with a 34-byte block. Its 36-bit sample count is zero for unknown length.
+    return (
+        len(header) == 26
+        and header[:4] == b"fLaC"
+        and header[4] & 0x7F == 0
+        and header[5:8] == b"\x00\x00\x22"
+        and int.from_bytes(header[21:26], "big") & ((1 << 36) - 1) == 0
+    )
+
+
 def load_audio_soundfile_first(
     path: BytesIO | Path | str,
     *,
@@ -33,6 +50,17 @@ def load_audio_soundfile_first(
     if backend in (None, "auto"):
         if isinstance(path, BytesIO):
             path.seek(0)
+        if _flac_length_unknown(path):
+            # libsndfile reports an unknown frame count as 2**63 - 1. Apply both limits at the native rate.
+            try:
+                samples, rate = audio_io.load_audio_torchcodec(
+                    path, sr=None, mono=mono, max_duration_s=max_duration_s, max_decode_bytes=max_decode_bytes
+                )
+            except ImportError as exc:
+                raise ValueError("FLAC with an unknown sample count requires TorchCodec and FFmpeg.") from exc
+            if sr is not None and sr != rate:
+                return audio_io.resample_audio_pyav(samples, orig_sr=rate, target_sr=sr), int(sr)
+            return samples, rate
         try:
             return audio_io.load_audio_soundfile(
                 path,

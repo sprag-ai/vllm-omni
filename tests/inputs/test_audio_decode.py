@@ -136,3 +136,63 @@ def test_auto_audio_decode_retains_pyav_when_other_decoders_are_unavailable(monk
 def test_auto_audio_decode_enforces_real_pcm_limits(ogg_bytes, limits):
     with pytest.raises(ValueError, match="duration|allocate"):
         audio_io.load_audio(BytesIO(ogg_bytes), sr=None, **limits)
+
+
+def flac_pair(rate, channels):
+    tone = np.sin(np.arange(rate) * 0.17).astype(np.float32)
+    samples = tone if channels == 1 else np.column_stack((tone, tone * 0.5))
+    buffer = BytesIO()
+    sf.write(buffer, samples, rate, format="FLAC", subtype="PCM_16")
+    known = buffer.getvalue()
+    # STREAMINFO packs the sample count into the low 36 bits after the sample depth.
+    unknown = known[:21] + bytes([known[21] & 0xF0]) + bytes(4) + known[26:]
+    return known, unknown
+
+
+@pytest.mark.parametrize(("rate", "channels"), [(8000, 1), (16000, 1), (22050, 2), (44100, 2), (48000, 1)])
+@pytest.mark.parametrize("source", ["bytes", "file"])
+def test_unknown_flac_length_preserves_resampled_audio(tmp_path, rate, channels, source):
+    known, unknown = flac_pair(rate, channels)
+    expected, _ = audio_io.load_audio_soundfile(BytesIO(known), sr=16000)
+    if source == "file":
+        path = tmp_path / "stream.flac"
+        path.write_bytes(unknown)
+    else:
+        path = BytesIO(unknown)
+        path.seek(5)
+    actual, sr = audio_io.load_audio(path, sr=16000, max_duration_s=1, max_decode_bytes=rate * channels * 4)
+    assert sr == 16000
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_unknown_flac_length_preserves_native_stereo():
+    known, unknown = flac_pair(48000, 2)
+    expected, _ = audio_io.load_audio_soundfile(BytesIO(known), sr=None, mono=False)
+    actual, sr = audio_io.load_audio(BytesIO(unknown), sr=None, mono=False)
+    assert sr == 48000
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("limits", [{"max_duration_s": 0.99}, {"max_decode_bytes": 48000 * 2 * 4 - 1}])
+def test_unknown_flac_length_enforces_decoded_limits(limits):
+    _, unknown = flac_pair(48000, 2)
+    with pytest.raises(ValueError, match="duration|memory"):
+        audio_io.load_audio(BytesIO(unknown), sr=16000, **limits)
+
+
+def test_unknown_flac_length_uses_torchcodec_only_for_auto(monkeypatch):
+    known, unknown = flac_pair(16000, 1)
+    expected = audio_io.AudioMediaIO().load_bytes(known)
+    actual = audio_io.AudioMediaIO().load_bytes(unknown)
+    assert actual[1] == expected[1]
+    np.testing.assert_array_equal(actual[0], expected[0])
+
+    def unavailable(*args, **kwargs):
+        raise ImportError("missing torchcodec")
+
+    monkeypatch.setattr(audio_io, "load_audio_torchcodec", unavailable)
+    with pytest.raises(ValueError, match="TorchCodec"):
+        audio_io.AudioMediaIO().load_bytes(unknown)
+    with pytest.raises(ValueError, match="duration|allocate"):
+        audio_io.load_audio(BytesIO(unknown), backend="soundfile", max_duration_s=5)
+    np.testing.assert_array_equal(audio_io.AudioMediaIO().load_bytes(known)[0], expected[0])
