@@ -683,7 +683,7 @@ class Qwen3TTSPromptEmbedsBuilder:
         if key in cache:
             cache.move_to_end(key)
             return cache[key]
-        cache[key] = AudioResampler(target_sr=int(target_sr))
+        cache[key] = AudioResampler(target_sr=int(target_sr), method="pyav")
         if len(cache) > self._resampler_cache_max:
             cache.popitem(last=False)
         return cache[key]

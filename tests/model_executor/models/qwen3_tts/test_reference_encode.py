@@ -8,6 +8,27 @@ import torch
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+def test_reference_resampler_handles_coprime_rates():
+    from collections import OrderedDict
+
+    import numpy as np
+    from vllm.multimodal.audio import resample_audio_pyav
+
+    from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import Qwen3TTSPromptEmbedsBuilder
+
+    builder = Qwen3TTSPromptEmbedsBuilder.__new__(Qwen3TTSPromptEmbedsBuilder)
+    builder._resampler_cache = OrderedDict()
+    builder._resampler_cache_max = 16
+    rate = 192001
+    resampler = builder._get_resampler(rate, 24000)
+    # Check before resampling because a sinc kernel for this ratio can exhaust worker memory.
+    assert resampler.method == "pyav"
+    audio = np.linspace(-1, 1, 2 * rate, dtype=np.float32)
+    samples = resampler.resample(audio, orig_sr=rate)
+    assert samples.shape == (48000,)
+    np.testing.assert_array_equal(samples, resample_audio_pyav(audio, orig_sr=rate, target_sr=24000))
+
+
 def test_mel_caches_stay_fp32_when_first_built_under_bf16_default():
     from vllm_omni.model_executor.models.qwen3_tts import prompt_embeds_builder as builder
 

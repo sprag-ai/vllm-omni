@@ -154,7 +154,7 @@ class Qwen3TTSTokenizer:
             audio = np.mean(audio, axis=-1)
 
         if sr != target_sr:
-            resampler = AudioResampler(target_sr=target_sr)
+            resampler = AudioResampler(target_sr=target_sr, method="pyav")
             audio = resampler.resample(audio, orig_sr=sr)
 
         return audio.astype(np.float32)
@@ -203,7 +203,7 @@ class Qwen3TTSTokenizer:
             if a.ndim > 1:
                 a = np.mean(a, axis=-1)
             if int(sr) != target_sr:
-                resampler = AudioResampler(target_sr=target_sr)
+                resampler = AudioResampler(target_sr=target_sr, method="pyav")
                 a = resampler.resample(a.astype(np.float32), orig_sr=int(sr))
             out.append(a.astype(np.float32))
         return out

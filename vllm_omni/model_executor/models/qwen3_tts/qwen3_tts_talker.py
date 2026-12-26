@@ -1363,7 +1363,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         fe = self._encoder_feature_extractor
         target_sr = int(fe.sampling_rate)
         if int(sr) != target_sr:
-            resampler = AudioResampler(target_sr=target_sr)
+            resampler = AudioResampler(target_sr=target_sr, method="pyav")
             wavs = [resampler.resample(w.astype(np.float32), orig_sr=int(sr)) for w in wavs]
 
         inputs = fe(
